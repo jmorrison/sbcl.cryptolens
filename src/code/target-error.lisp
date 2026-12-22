@@ -75,7 +75,7 @@
 ;; 2) and for which the restart test returns non-NIL for CONDITION.
 ;; When CALL-TEST-P is non-NIL, all restarts are processed.
 (defun map-restarts (function &optional condition (call-test-p t))
-  (declare (function function))
+  (declare (function function) (dynamic-extent function))
   (let ((stack *restart-test-stack*))
     (dolist (restart-cluster *restart-clusters*)
       (dolist (restart restart-cluster)
@@ -110,8 +110,6 @@ restarts associated with CONDITION (or with no condition) will be returned."
          (named-restart-p (restart)
            (when (eq identifier (restart-name restart))
              (return-from %find-restart restart))))
-    ;; KLUDGE: can the compiler infer this dx automatically?
-    (declare (dynamic-extent #'eq-restart-p #'named-restart-p))
     (if (typep identifier 'restart)
         ;; The code under #+previous-... below breaks the abstraction
         ;; introduced by MAP-RESTARTS, but is about twice as
@@ -390,6 +388,7 @@ with that condition (or with no condition) will be returned."
                    (find type-err-layout (layout-inherits layout)))))
            ;; avoid full calls to STACK-ALLOCATED-P here
            (stackp (x)
+             (declare (special sb-vm:*control-stack-start* sb-vm:*control-stack-end*))
              (let ((addr (get-lisp-obj-address x)))
                (and (sb-vm:is-lisp-pointer addr)
                     (<= (get-lisp-obj-address sb-vm:*control-stack-start*) addr)
@@ -453,6 +452,9 @@ with that condition (or with no condition) will be returned."
     (when (eq (%instance-ref condition i) 'dx-object-type)
       (return (%instance-ref condition (1+ i))))))
 
+#+sb-devel
+(defvar *check-type-error-consistency* nil)
+
 (defun make-condition (type &rest initargs)
   "Make an instance of a condition object using the specified initargs."
   ;; Note: While ANSI specifies no exceptional situations in this function,
@@ -486,6 +488,19 @@ with that condition (or with no condition) will be returned."
                     (find-slot-default condition classoid hslot))
               (condition-assigned-slots condition))))
 
+    #+sb-devel
+    (when (and *check-type-error-consistency* (typep condition 'type-error))
+      (let* ((expected-type (type-error-expected-type condition))
+             (typecheckfun (compile nil `(lambda (x)
+                                           (declare (optimize safety))
+                                           (the ,expected-type x)))))
+        (handler-case
+            (let ((*check-type-error-consistency* nil))
+              (funcall typecheckfun (type-error-datum condition)))
+          (type-error ())
+          (:no-error (x)
+            (bug "DATUM ~S is of EXPECTED-TYPE ~S" x expected-type)))))
+
     condition))
 
 ;;;; DEFINE-CONDITION
@@ -513,12 +528,9 @@ with that condition (or with no condition) will be returned."
          `(condition-slot-reader ,name))))
 (defun install-condition-slot-writer (name condition slot-name)
   (declare (ignore condition))
-  (setf (fdefinition name)
-        (set-closure-name
-         (lambda (new-value condition)
-           (set-condition-slot-value condition new-value slot-name))
-         t
-         `(condition-slot-writer ,name))))
+  ;; Builtin condition types don't need writer functions.
+  ;; It'll be allowed post-build - if you must - when this function gets redefined.
+  (error "Won't make a condition-slot-writer for ~S ~S" name slot-name))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
 (defun %%compiler-define-condition (name direct-supers layout readers writers)
@@ -626,9 +638,9 @@ with that condition (or with no condition) will be returned."
    report function from the specified PARENT-TYPEs. A slot spec is a list of:
      (slot-name :reader <rname> :initarg <iname> {Option Value}*
 
-   The DEFINE-CLASS slot options :ALLOCATION, :INITFORM, [slot] :DOCUMENTATION
-   and :TYPE and the overall options :DEFAULT-INITARGS and
-   [type] :DOCUMENTATION are also allowed.
+   The DEFCLASS slot options :ALLOCATION, :INITFORM, [slot]
+   :DOCUMENTATION and :TYPE and the overall options :DEFAULT-INITARGS
+   and [type] :DOCUMENTATION are also allowed.
 
    The :REPORT option is peculiar to DEFINE-CONDITION. Its argument is either
    a string or a two-argument lambda or function name. If a function, the
@@ -831,6 +843,8 @@ with that condition (or with no condition) will be returned."
        (struct-context
         (format nil "when setting slot ~s of structure ~s"
                 (cddr context) (cadr context)))
+       (sb-pcl::slot
+        (format nil "when setting slot ~s" (cadr context)))
        (t context)))
     ((eql sb-c::aref-context)
      (let (*print-circle*)
@@ -853,23 +867,30 @@ with that condition (or with no condition) will be returned."
   (:report report-general-type-error))
 (defun report-general-type-error (condition stream)
   (let ((type (type-error-expected-type condition))
-        (context (type-error-context condition)))
-    (if (eq context :multiple-values)
-        (format stream  "~@<The values ~
+        (context (type-error-context condition))
+        (datum (type-error-datum condition)))
+    (case context
+      (:multiple-values
+       (format stream  "~@<The values ~
                          ~@:_~2@T~S ~
                          ~@:_are not of type ~
                          ~@:_~2@T~/sb-impl:print-type-specifier/~:@>"
-                   (type-error-datum condition)
-                   type)
-        (format stream  "~@<The value ~
+               datum
+               type))
+      (sb-c::coerce-context
+       (format stream "~S can't be converted to type ~
+                       ~/sb-impl:print-type-specifier/."
+               datum type))
+      (t
+       (format stream  "~@<The value ~
                          ~@:_~2@T~S ~
                          ~@:_is not of type ~
                          ~@:_~2@T~/sb-impl:print-type-specifier/~@[ ~
                          ~@:_~a~]~:@>"
-                (type-error-datum condition)
-                type
-                (decode-type-error-context (type-error-context condition)
-                                           type)))))
+               datum
+               type
+               (decode-type-error-context (type-error-context condition)
+                                          type))))))
 
 ;;; not specified by ANSI, but too useful not to have around.
 (define-condition simple-style-warning (simple-condition style-warning) ())
@@ -1156,10 +1177,6 @@ with that condition (or with no condition) will be returned."
 (define-condition simple-reference-warning (reference-condition simple-warning)
   ())
 
-(define-condition arguments-out-of-domain-error
-    (arithmetic-error reference-condition)
-  ())
-
 ;; per CLHS: "The consequences are unspecified if functions are ...
 ;; multiply defined in the same file." so we are within reason to do any
 ;; unspecified behavior at compile-time and/or time, but the compiler was
@@ -1316,6 +1333,10 @@ signalled when an operation on a symbol violates a package lock. The
 symbol that caused the violation is accessed by the function
 SB-EXT:PACKAGE-LOCKED-ERROR-SYMBOL."))
 
+(setf (documentation #'package-locked-error-symbol t)
+      "Return the symbol that caused the SYMBOL-PACKAGE-LOCKED-ERROR
+      condition.")
+
 (define-condition undefined-alien-error (cell-error) ()
   (:report
    (lambda (condition stream)
@@ -1389,14 +1410,15 @@ SB-EXT:PACKAGE-LOCKED-ERROR-SYMBOL."))
      (let ((array (invalid-array-index-error-array condition))
            (index (type-error-datum condition)))
        (if (integerp index)
-           (format stream "Invalid index ~S for ~@[axis ~W of ~]~S, ~
-                           should be a non-negative integer below ~W."
+           (format stream "Invalid index ~D for ~@[axis ~D of ~]~
+~S~@[, ~:@_should be a non-negative integer below ~D~]."
                    (type-error-datum condition)
                    (when (> (array-rank array) 1)
                      (invalid-array-index-error-axis condition))
                    (type-of array)
                    ;; Extract the bound from (INTEGER 0 (BOUND))
-                   (caaddr (type-error-expected-type condition)))
+                   (let ((max (caaddr (type-error-expected-type condition))))
+                     (if (> max 0) max)))
            (format stream "~s is not of type INTEGER." index))))))
 
 (define-condition invalid-array-error (reference-condition type-error) ()
@@ -1448,21 +1470,25 @@ SB-EXT:PACKAGE-LOCKED-ERROR-SYMBOL."))
    (lambda (condition stream)
      (let ((sequence (slot-value condition 'sequence))
            (index (type-error-datum condition)))
-       (if (vectorp sequence)
-           (format stream "Invalid index ~W for ~S ~@[with fill-pointer ~a~], ~
-                           should be a non-negative integer below ~W."
-                   index
-                   (type-of sequence)
-                   (and (array-has-fill-pointer-p sequence)
-                        (fill-pointer sequence))
-                   (length sequence))
-           (format stream
-                   "The index ~S is too large for a ~a of length ~s."
-                   index
-                   (if (listp sequence)
-                       "list"
-                       "sequence")
-                   (length sequence)))))))
+       (cond ((integerp sequence)
+              (format stream "Invalid index ~d for a &rest list of length ~d."
+                      index sequence))
+             ((vectorp sequence)
+              (format stream "Invalid index ~D for ~S~@[ with fill-pointer ~D~]~
+~@[, ~:@_should be a non-negative integer below ~D~]."
+                      index
+                      (type-of sequence)
+                      (and (array-has-fill-pointer-p sequence)
+                           (fill-pointer sequence))
+                      (let ((l (length sequence))) (if (> l 0) l))))
+             (t
+              (format stream
+                      "The index ~D is too large for a ~a of length ~D."
+                      index
+                      (if (listp sequence)
+                          "list"
+                          "sequence")
+                      (length sequence))))))))
 
 (define-condition bounding-indices-bad-error (reference-condition type-error)
   ((object :reader bounding-indices-bad-object :initarg :object))
@@ -1659,18 +1685,14 @@ stepped."))
                (step-condition-args condition)))))
   (:documentation "Condition signalled by code compiled with
 single-stepping information when about to execute a form.
-STEP-CONDITION-FORM holds the form, STEP-CONDITION-PATHNAME holds the
-pathname of the original file or NIL, and STEP-CONDITION-SOURCE-PATH
-holds the source-path to the original form within that file or NIL.
-Associated with this condition are always the restarts STEP-INTO,
-STEP-NEXT, and STEP-CONTINUE."))
+STEP-CONDITION-FORM holds the form. Associated with this condition are
+always the restarts STEP-INTO, STEP-NEXT, and STEP-CONTINUE."))
 
 (define-condition step-result-condition (step-condition)
   ((result :initarg :result :reader step-condition-result)))
 
 (setf (documentation 'step-condition-result 'function)
-      "Return values associated with STEP-VALUES-CONDITION as a list,
-or the variable value associated with STEP-VARIABLE-CONDITION.")
+      "Return values associated with STEP-VALUES-CONDITION as a list.")
 
 (define-condition step-values-condition (step-result-condition)
   ()
@@ -1763,7 +1785,7 @@ handled by any other handler, it will be muffled.")
          (debug-source (when debug-info
                          (sb-c::debug-info-source debug-info)))
          (namestring (when debug-source
-                       (debug-source-namestring debug-source))))
+                       (sb-c::debug-source-namestring debug-source))))
     namestring))
 
 (defun interesting-function-redefinition-warning-p (warning old)
@@ -2363,13 +2385,13 @@ PROCEED WITH CAUTION."))))
 
 PROCEED WITH CAUTION."))))
 
+(sb-impl:define-thread-local *heap-exhausted-error-available-bytes*)
+(sb-impl:define-thread-local *heap-exhausted-error-requested-bytes*)
 (define-condition heap-exhausted-error (storage-condition)
   ()
   (:report
    (lambda (condition stream)
      (declare (ignore condition))
-     (declare (special *heap-exhausted-error-available-bytes*
-                       *heap-exhausted-error-requested-bytes*))
      ;; See comments in interr.lisp -- there is a method to this madness.
      (if (and (boundp '*heap-exhausted-error-available-bytes*)
               (boundp '*heap-exhausted-error-requested-bytes*))
@@ -2385,6 +2407,15 @@ PROCEED WITH CAUTION."
                  "A ~S condition without bindings for heap statistics.  (If
 you did not expect to see this message, please report it."
                  'heap-exhausted-error)))))
+
+(define-condition arena-exhausted-error (storage-condition)
+  ((arena :initarg :arena)
+   (request :initarg :request))
+  (:report
+   (lambda (condition stream)
+     (format stream "Arena ~A exhausted: ~D bytes requested."
+             (slot-value condition 'arena)
+             (slot-value condition 'request)))))
 
 (define-condition system-condition (condition)
   ((address :initarg :address :reader system-condition-address :initform nil)
@@ -2433,7 +2464,7 @@ you did not expect to see this message, please report it."
      (print-unreadable-object (object stream :type t :identity t)))))
 
 
-(defun assert-error (assertion &rest rest)
+(define-error-wrapper assert-error (assertion &rest rest)
   (let* ((rest rest)
          (n-args-and-values (if (fixnump (car rest))
                                 (* (pop rest) 2)
@@ -2491,7 +2522,7 @@ you did not expect to see this message, please report it."
   (finish-output *query-io*)
   (multiple-value-list (eval (read *query-io*))))
 
-(defun check-type-error (place place-value type &optional type-string)
+(define-error-wrapper check-type-error (place place-value type &optional type-string)
   (let ((condition
          (make-condition
           'simple-type-error
@@ -2506,6 +2537,30 @@ you did not expect to see this message, please report it."
                   (format stream "Supply a new value for ~S." place))
         :interactive read-evaluated-form
         value))))
+
+(define-error-wrapper check-type-error-trap (place value type)
+  (multiple-value-bind (place type type-string)
+      (if (stringp type)
+          (values (car place) (cdr place) type)
+          (values place type))
+    (loop
+     (let ((condition
+             (make-condition
+              'simple-type-error
+              :datum value
+              :expected-type type
+              :format-control
+              "The value of ~S is ~S, which is not ~:[of type ~S~;~:*~A~]."
+              :format-arguments (list place value type-string type))))
+       (restart-case (error condition)
+         (store-value (new-value)
+           :report (lambda (stream)
+                     (format stream "Supply a new value for ~S." place))
+           :interactive read-evaluated-form
+           (setf value new-value)
+           (when (typep new-value type)
+             (return))))))
+    value))
 
 (define-error-wrapper etypecase-failure (value keys)
   (error 'case-failure

@@ -31,11 +31,11 @@
 ;;;    SC-Offset of primary location (as var-length integer)
 ;;;    [If has save SC, SC-OFFSET of save location (as var-length integer)]
 
-(defconstant compiled-debug-var-uninterned             #b00000001)
+(defconstant compiled-debug-var-uninterned             #b00000001) ;; if -packaged then package-id is stored
 (defconstant compiled-debug-var-packaged               #b00000010)
 (defconstant compiled-debug-var-environment-live       #b00000100)
 (defconstant compiled-debug-var-save-loc-p             #b00001000)
-(defconstant compiled-debug-var-same-name-p            #b00010000)
+(defconstant compiled-debug-var-same-name-p            #b00010000) ;; if -packaged => -same-package-p
 (defconstant compiled-debug-var-minimal-p              #b00100000)
 (defconstant compiled-debug-var-deleted-p              #b01000000)
 (defconstant compiled-debug-var-indirect-p             #b10000000)
@@ -44,6 +44,9 @@
 ;;;;
 ;;;;    Compiled debug blocks are in a packed binary representation in the
 ;;;; DEBUG-FUN-BLOCKS:
+;;;;    number of successors + bit flags
+;;;;    elsewhere-p
+;;;;    ...ordinal number of each successor in the function's block vector...
 ;;;;    number of locations in this block
 ;;;;    kind of first location (single byte)
 ;;;;    delta from previous PC (or from 0 if first location in function.)
@@ -53,6 +56,10 @@
 ;;;;    ...more <kind, delta, top level form offset, form-number, live-set>
 ;;;;       tuples...
 
+(defconstant-eqx compiled-debug-block-nsucc-shift 1 #'equalp)
+(defconstant compiled-debug-block-elsewhere-p #b1)
+
+(defconstant-eqx compiled-code-location-kind-byte (byte 3 0) #'equalp)
 (defconstant-eqx +compiled-code-location-kinds+
     #(:unknown-return :known-return :internal-error :non-local-exit
       :block-start :call-site :single-value-return :non-local-entry)
@@ -61,7 +68,7 @@
 (eval-when (:compile-toplevel)
   (assert (<= (integer-length (1- (length +compiled-code-location-kinds+))) 3)))
 
-;;; Location flags, encoded in the low 4 bits of loction kind byte
+;;; Location flags, encoded in the low 4 bits of location kind byte
 (defconstant compiled-code-location-stepping         (ash #b00001 3))
 (defconstant compiled-code-location-context          (ash #b00010 3))
 (defconstant compiled-code-location-live             (ash #b00100 3))
@@ -75,12 +82,13 @@
 
 ;;;; DEBUG-FUN objects
 
-(def!struct (debug-fun (:constructor nil)
-                       (:copier nil)))
+(defstruct (debug-fun (:constructor nil)
+                      (:copier nil)))
 
-(def!struct (compiled-debug-fun (:include debug-fun)
-                                (:copier nil)
-                                (:pure t))
+(defstruct (compiled-debug-fun (:include debug-fun)
+                               (:copier nil)
+                               #-sb-xc-host
+                               (:pure t))
   ;; KLUDGE: Courtesy of more than a decade of, ah, organic growth in
   ;; CMU CL, there are two distinct -- but coupled -- mechanisms to
   ;; finding the name of a function. The slot here is one mechanism
@@ -109,7 +117,6 @@
   ;; blocks were emitted. The first block is the start of the
   ;; function. This slot may be NIL to save space.
   (blocks nil :type (or (simple-array (unsigned-byte 8) (*))
-                        (simple-array (signed-byte 8) (*))
                         ;; hack to pack the fun form-number here on
                         ;; low debug.
                         integer
@@ -174,13 +181,13 @@
   (return-pc-pass (missing-arg) :type sc+offset :read-only t)
   #-fp-and-pc-standard-save
   (old-fp (missing-arg) :type sc+offset :read-only t)
-  #-fp-and-pc-standard-save
-  (lra-saved-pc (missing-arg) :type sc+offset :read-only t)
-  #-fp-and-pc-standard-save
-  (cfp-saved-pc (missing-arg) :type sc+offset :read-only t)
   (closure-save (missing-arg) :type (or sc+offset null) :read-only t)
   #+unwind-to-frame-and-call-vop
   (bsp-save (missing-arg) :type (or sc+offset null) :read-only t)
+  #-fp-and-pc-standard-save
+  (lra-saved-pc (missing-arg) :type index :read-only t)
+  #-fp-and-pc-standard-save
+  (cfp-saved-pc (missing-arg) :type index :read-only t)
   ;; The earliest PC in this function at which the environment is
   ;; properly initialized (arguments moved from passing locations,
   ;; etc.)
@@ -254,7 +261,6 @@
 
 ;;; If true, blocks have been dumped.
 (defconstant packed-debug-fun-blocks-bit (ash 1 1))
-(defconstant packed-debug-fun-blocks-compressed-bit (ash 1 7))
 
 ;;; If true, non-minimal arguments have been dumped.
 (defconstant packed-debug-fun-non-minimal-arguments-bit (ash 1 2))
@@ -268,6 +274,9 @@
 ;;; If true, the bsp save location has been dumped.
 #+unwind-to-frame-and-call-vop
 (defconstant packed-debug-fun-bsp-save-loc-bit (ash 1 5))
+
+
+(defconstant packed-debug-fun-previous-name (ash 1 6))
 
 ;;; The following are codes for the marker symbols used to indicate
 ;;; call syntax.
@@ -308,6 +317,7 @@
 ;;;; DEBUG-INFO structures
 
 (def!struct (debug-info
+             (:constructor nil)
              (:copier nil))
   ;; Some string describing something about the code in this component.
   (name (missing-arg) :type t :read-only t)
@@ -317,8 +327,15 @@
 
 (def!struct (compiled-debug-info
              (:include debug-info)
+             (:constructor !make-compiled-debug-info
+                           (name eh-locs package fun-map contexts rest))
              (:copier nil)
              (:pure t))
+  ;; PC offsets at which the C runtime must be able to handle a SIGSEGV
+  ;; not generated by an explicit trapping instruction.  Conceptually
+  ;; similar to a JVM's optimistic null-pointer-exception handling,
+  ;; we assume the code will almost never trap, but occasionally may.
+ (eh-locs) ; exception handling loc, sorted array of (unsigned-byte 32)
   ;; The package that DEBUG-FUN-VARS were dumped relative
   ;; to. Locations that aren't packaged are in this package.
   (package (missing-arg) :type package :read-only t)
@@ -331,10 +348,12 @@
   ;; are in sorted order, so we can binary-search. We omit the first
   ;; and last PC, since their values are 0 and the length of the code
   ;; vector.
-  (fun-map (missing-arg) :type (simple-array (unsigned-byte 8) (*)) :read-only t)
+  (fun-map (missing-arg) :type (or (simple-array (unsigned-byte 8) (*))
+                                   (simple-array (signed-byte 8) (*))) :read-only t)
   ;; Location contexts
   ;; A (simple-array * (*)) or a context if there's only one context.
-  (contexts nil :type t :read-only t))
+  (contexts nil :type t :read-only t)
+  (rest))
 
 ;;;; file reading
 ;;;;
@@ -352,11 +371,14 @@
              (:copier nil)
              (:print-object (lambda (s stream)
                               (print-unreadable-object (s stream :type t)
-                                (princ (file-info-truename s) stream)))))
+                                (princ (or (file-info-pathname s) (file-info-%truename s))
+                                       stream)))))
   ;; If a file, the truename of the corresponding source file. If from
   ;; a Lisp form, :LISP. In COMPILE-FILE, this gets filled lazily
   ;; after the file gets opened.
-  (truename nil :type (or pathname null (eql :lisp)))
+  ;; Can also be :DEFER if you want to lazily populate the slot,
+  ;; or :FAIL if you want to prevent use of truenames.
+  (%truename nil :type (or pathname null (member :lisp :defer :fail)))
   ;; the external format that we'll call OPEN with, if NAME is a file.
   (external-format nil  :read-only t)
   ;; the defaulted, but not necessarily absolute file name (i.e. prior
@@ -385,6 +407,12 @@
   ;; Typically this matters for DEFTYPE and DEFMACRO.
   (style-warning-tracker nil :type list))
 
+(defun file-info-truename (x)
+  (case (file-info-%truename x)
+    (:defer (setf (file-info-%truename x) (truename (file-info-pathname x))))
+    (:fail (error "Don't inquire FILE-INFO-TRUENAME"))
+    (t (file-info-%truename x))))
+
 ;;; The SOURCE-INFO structure provides a handle on all the source
 ;;; information for an entire compilation.
 (defstruct (source-info
@@ -410,3 +438,13 @@
   ;; The compiler really needs to be made more aware of
   ;; some issues involving recursive structures.
   (parent nil :type (or null source-info) :read-only t))
+
+(defun make-sc+offset (sc-number offset)
+  ;; Both any-reg and descriptor-reg are tagged and are accessed in
+  ;; the same way, combine them to reduce debug info size.
+  (when (eq sc-number sb-vm:any-reg-sc-number)
+    (setf sc-number sb-vm:descriptor-reg-sc-number))
+  (dpb (ash sc-number (- (byte-size (car +sc+offset-scn-bytes+))))
+       (cadr +sc+offset-scn-bytes+)
+       (logior (ash offset (byte-position (car +sc+offset-offset-bytes+)))
+               (logand sc-number (ldb (car +sc+offset-scn-bytes+) -1)))))

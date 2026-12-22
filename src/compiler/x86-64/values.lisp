@@ -48,6 +48,12 @@
           while moved
           do (inst add (tn-ref-tn moved) rdi))))
 
+(defun notany-nil-relative-p (vals)
+  (do ((tn-ref vals (tn-ref-across tn-ref)))
+      ((null tn-ref) t)
+    (when (nil-relative-p (encode-value-if-immediate (tn-ref-tn tn-ref)))
+      (return nil))))
+
 ;;; Push some values onto the stack, returning the start and number of values
 ;;; pushed as results. It is assumed that the Vals are wired to the standard
 ;;; argument locations. Nvals is the number of values to push.
@@ -59,7 +65,7 @@
   (:args (vals :more t :scs (descriptor-reg any-reg immediate constant)))
   (:results (start :from :load) (count))
   (:info nvals)
-  (:temporary (:scs (descriptor-reg)) temp)
+  (:temporary (:scs (descriptor-reg) :unused-if (notany-nil-relative-p vals)) temp)
   (:vop-var vop)
   (:generator 20
     (unless (eq (tn-kind start) :unused)
@@ -67,15 +73,10 @@
     (do ((tn-ref vals (tn-ref-across tn-ref)))
         ((null tn-ref))
       (let ((tn (tn-ref-tn tn-ref)))
-        (inst push (sc-case tn
-                     (constant
-                      (load-constant vop tn temp)
-                      temp)
-                     (t
-                      (let ((value (encode-value-if-immediate tn)))
-                        (if (integerp value)
-                            (constantize value)
-                            value)))))))
+        (inst push (let ((value (encode-value-if-immediate tn)))
+                     (cond ((integerp value) (constantize value))
+                           ((nil-relative-p value) (move-immediate temp value))
+                           (t value))))))
     (unless (eq (tn-kind count) :unused)
       (inst mov count (fixnumize nvals)))))
 
@@ -84,7 +85,6 @@
 (define-vop (values-list)
   (:args (arg :scs (descriptor-reg) :target list))
   (:arg-refs arg-ref)
-  (:policy :fast-safe)
   (:results (start :scs (any-reg))
             (count :scs (any-reg)))
   (:temporary (:sc descriptor-reg :from (:argument 0) :to (:result 1)) list)
@@ -92,6 +92,7 @@
   (:vop-var vop)
   (:node-var node)
   (:save-p :compute-only)
+  (:check-type t)
   (:generator 0
     (move list arg)
 
@@ -102,7 +103,7 @@
                (not (csubtypep (tn-ref-type arg-ref) (specifier-type 'list))))
       (inst jmp type-check))
     LOOP
-    (inst cmp list nil-value)
+    (inst cmp list null-tn)
     (inst jmp :e DONE)
     (pushw list cons-car-slot list-pointer-lowtag)
     (loadw list list cons-cdr-slot list-pointer-lowtag)
@@ -117,7 +118,6 @@
     (unless (eq (tn-kind count) :unused)
       (inst mov count start)            ; start is high address
       (inst sub count rsp-tn)           ; stackp is low address
-      #-#.(cl:if (cl:= sb-vm:word-shift sb-vm:n-fixnum-tag-bits) '(and) '(or))
       (inst shr count (- word-shift n-fixnum-tag-bits)))))
 
 ;;; Copy the more arg block to the top of the stack so we can use them
@@ -146,8 +146,7 @@
         (inst lea loop-index (ea nil num (ash 1 (- word-shift n-fixnum-tag-bits)))))
     (unless (eq (tn-kind start) :unused)
       (inst mov start rsp-tn))
-    (inst test rcx-tn rcx-tn)
-    (inst jmp :z DONE)  ; check for 0 count?
+    (inst jrcxz DONE)  ; check for 0 count?
 
     (inst sub rsp-tn loop-index)
     (inst sub src loop-index)

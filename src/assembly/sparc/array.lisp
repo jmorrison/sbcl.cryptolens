@@ -12,7 +12,6 @@
 (in-package "SB-VM")
 
 (define-assembly-routine (allocate-vector-on-heap
-                          (:policy :fast-safe)
                           (:arg-types positive-fixnum
                                       positive-fixnum
                                       positive-fixnum))
@@ -35,7 +34,6 @@
   (move result vector))
 
 (define-assembly-routine (allocate-vector-on-stack
-                          (:policy :fast-safe)
                           (:arg-types positive-fixnum
                                       positive-fixnum
                                       positive-fixnum))
@@ -51,6 +49,7 @@
     ;; boxed words == unboxed bytes
     (inst add ndescr words (* (1+ vector-data-offset) n-word-bytes))
     (inst andn ndescr 7)
+    (generate-stack-overflow-check nil ndescr gc-temp)
     (allocation nil ndescr other-pointer-lowtag vector :temp-tn gc-temp
                 :stack-p t)
     ;; We're pseudo-atomic here, so we can do whatever is most convenient

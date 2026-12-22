@@ -166,9 +166,10 @@ If a THREAD is supplied, FUNCTION is run in that thread. If THREAD is
 T, a new thread is created for FUNCTION each time the timer is
 triggered. If THREAD is NIL, FUNCTION is run in an unspecified thread.
 
-When THREAD is not T, INTERRUPT-THREAD is used to run FUNCTION and the
-ordering guarantees of INTERRUPT-THREAD apply. In that case, FUNCTION
-runs with interrupts disabled but WITH-INTERRUPTS is allowed.")
+When THREAD is not T, SB-THREAD:INTERRUPT-THREAD is used to run
+FUNCTION and the ordering guarantees of SB-THREAD:INTERRUPT-THREAD
+apply. In that case, FUNCTION runs with interrupts disabled but
+WITH-INTERRUPTS is allowed.")
 
 (defun timer-name (timer)
   "Return the name of TIMER."
@@ -421,6 +422,22 @@ triggers."
             (real-time->sec-and-nsec delta)))
         (%clear-system-timer))))
 
+;;; Caution: both cases below - (eq thread t) or not - are on thin ice.
+;;; Case 1: MAKE-THREAD is definitely not technically legal because pthread_create
+;;;   can not (necessarily) be called from the SIGALRM handler which we're currently
+;;;   inside of (if maybe_now_maybe_later did not defer the signal to a
+;;;   receive-pending-interrupt trap). And if it did defer, it's nonetheless still
+;;;   not fair game, because in that case we're in whatever the signal handler is
+;;;   which handles a breakpoint trap. Deferral has a higher chance of succeeding
+;;;   because we're less likely to be holding any pthread mutex, since the interrupt
+;;;   was in Lisp (not foreign) code. If users are really accustomed to making timers
+;;;   that run in a separate thread, there needs to be a dedicated thread if not
+;;;   a thread pool. I suspect that users do (or can) implement the latter themselves.
+;;; Case 2: Though most pthread libraries allow pthread_kill inside a signal handler
+;;;   (i.e. the SIGALRM handler we're in), there is evidence that some implementations
+;;;   do not correctly support it, as per the comment above sb_thread_kill. Such
+;;;   libpthread is probably buggy, because POSIX added it to the OK list
+;;;   according to https://man7.org/linux/man-pages/man7/signal-safety.7.html
 (defun run-timer (timer)
   (let ((function (%timer-interrupt-function timer))
         (thread (%timer-thread timer)))
@@ -477,21 +494,22 @@ condition after at least EXPIRES seconds have passed.
 
 Note that it is never safe to unwind from an asynchronous condition. Consider:
 
-  (defun call-with-foo (function)
-    (let (foo)
-      (unwind-protect
-         (progn
-           (setf foo (get-foo))
-           (funcall function foo))
-       (when foo
-         (release-foo foo)))))
+    (defun call-with-foo (function)
+      (let (foo)
+        (unwind-protect
+           (progn
+             (setf foo (get-foo))
+             (funcall function foo))
+         (when foo
+           (release-foo foo)))))
 
-If TIMEOUT occurs after GET-FOO has executed, but before the assignment, then
-RELEASE-FOO will be missed. While individual sites like this can be made proof
-against asynchronous unwinds, this doesn't solve the fundamental issue, as all
-the frames potentially unwound through need to be proofed, which includes both
-system and application code -- and in essence proofing everything will make
-the system uninterruptible."
+If TIMEOUT occurs after `GET-FOO` has executed, but before the
+assignment, then `RELEASE-FOO` will be missed. While individual sites
+like this can be made proof against asynchronous unwinds, this doesn't
+solve the fundamental issue, as all the frames potentially unwound
+through need to be proofed, which includes both system and application
+code -- and in essence proofing everything will make the system
+uninterruptible."
   `(dx-flet ((timeout-body () ,@body))
      (let ((expires ,expires))
        ;; FIXME: a temporary compatibility workaround for CLX, if unsafe

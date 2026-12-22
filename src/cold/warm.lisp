@@ -43,7 +43,8 @@ sb-kernel::
             (safety 2) (speed 2)
             ;; never insert stepper conditions
             (sb-c:insert-step-conditions 0)
-            (sb-c:alien-funcall-saves-fp-and-pc #+x86 3 #-x86 0)))
+            (sb-c:alien-funcall-saves-fp-and-pc #+x86 3 #-x86 0)
+            (sb-c:store-coverage-data #+sb-cover-for-internals 3 #-sb-cover-for-internals 0)))
 
 (locally
     (declare (notinline find-symbol)) ; don't ask
@@ -74,7 +75,7 @@ sb-kernel::
                  '(sb-c::conset sb-kernel:args-type
                    sb-kernel:array-type
                    sb-kernel:character-set-type
-                   sb-kernel:numeric-type
+                   sb-kernel:numeric-union-type
                    sb-kernel:member-type)))))
 
 ;;; Assert that genesis preserved shadowing symbols.
@@ -158,12 +159,12 @@ sb-kernel::
                     (ecase (if (boundp '*compile-files-p*) *compile-files-p* t)
                      ((t)
                       (let ((sb-c::*source-namestring* fullname)
+                            (sb-vm::*eager-tls-assignment* t)
                             (sb-c::*force-system-tlab*
                              (or (search "src/pcl" stem)
-                                 (search "src/code/aprof" stem)))
-                            (sb-ext:*derive-function-types*
-                              (unless (search "/pcl/" stem)
-                                t)))
+                                 (search "src/code/aprof" stem)
+                                 (search "src/code/ntrace" stem)))
+                            (sb-ext:*derive-function-types* t))
                         (ensure-directories-exist output)
                         ;; Like PROCLAIM-TARGET-OPTIMIZATION in 'compile-cold-sbcl'
                         ;; We should probably stash a copy of the POLICY instance from
@@ -239,7 +240,8 @@ sb-kernel::
       (dolist (cell (sort list #'> :key #'car))
         (format output "~7d ~s~%" (car cell) (cdr cell))))))
 
-(when (sb-sys:find-dynamic-foreign-symbol-address "tot_gc_nsec")
+(when (and (sb-sys:find-dynamic-foreign-symbol-address "tot_gc_nsec")
+           (zerop (extern-alien "lisp_startup_options" char)))
   (let* ((run-sec (/ (get-internal-real-time) internal-time-units-per-second))
          (gc-nsec (extern-alien "tot_gc_nsec" unsigned))
          (gc-msec (/ (float gc-nsec) 1000000)))

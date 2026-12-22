@@ -955,7 +955,7 @@
 
 ;;;; MUFFLE-CONDITIONS test (corresponds to the test in the manual)
 ; FIXME: make a better test!
-(with-test (:name muffle-conditions :skipped-on (or :ppc64 :x86-64))
+(with-test (:name muffle-conditions :skipped-on (or :ppc64 :x86-64 :arm64))
   (multiple-value-bind (fun failure-p warnings style-warnings notes)
       (checked-compile
        '(lambda (x)
@@ -1805,28 +1805,25 @@
   (+ arg0 arg1))
 (declaim (notinline target-fun))
 
-;; That issue aside, neither sb-introspect nor ctu:find-named-callees
-;; can examine an interpreted function for its callees,
-;; so we can't actually use this function.
 (defun test-target-fun-called (fun res)
-  (assert (member #'target-fun
-                  (ctu:find-named-callees #'caller-fun-1)))
+  (assert (member 'target-fun (ctu:find-named-callees #'caller-fun-1)))
   (assert (equal (funcall fun) res)))
 
 (defun caller-fun-1 ()
   (funcall 'target-fun 1 2))
-#-interpreter(test-target-fun-called #'caller-fun-1 3)
+(compile 'caller-fun-1) ; in case #+interpreter
+(test-target-fun-called #'caller-fun-1 3)
 
 (defun caller-fun-2 ()
   (declare (inline target-fun))
   (apply 'target-fun 1 '(3)))
-#-interpreter(test-target-fun-called #'caller-fun-2 4)
+(test-target-fun-called #'caller-fun-2 4)
 
 (defun caller-fun-3 ()
   (flet ((target-fun (a b)
            (- a b)))
     (list (funcall #'target-fun 1 4) (funcall 'target-fun 1 4))))
-#-interpreter(test-target-fun-called #'caller-fun-3 (list -3 5))
+(test-target-fun-called #'caller-fun-3 (list -3 5))
 
 ;;; Reported by NIIMI Satoshi
 ;;; Subject: [Sbcl-devel] compilation error with optimization
@@ -2809,11 +2806,7 @@
         (list (list nil)))
     (ctu:assert-no-consing (funcall fun list))))
 
-
-(with-test (:name :ftype-return-type-conflict
-            ;; Not having UNWIND-TO-FRAME-AND-CALL-VOP changes
-            ;; the condition type here?
-            :fails-on (not :unwind-to-frame-and-call-vop))
+(with-test (:name :ftype-return-type-conflict)
   (proclaim '(ftype (function () fixnum) ftype-return-type-conflict))
   (checked-compile-and-assert (:optimize :safe :allow-warnings t)
       `(sb-int:named-lambda ftype-return-type-conflict () nil)
@@ -3219,17 +3212,17 @@
        (funcall (if t #'inline-fun) 'a)))
    :load t)
   (assert (equal (ctu:find-named-callees (symbol-function 'new-inline-functional-type-conflict.2))
-                 (list #'print)))
+                 '(print)))
   ;; We want to share the functional on space > speed, so we should
   ;; have 3 code segments: one for
   ;; NEW-INLINE-FUNCTIONAL-TYPE-CONFLICT.2's XEP, one for
   ;; NEW-INLINE-FUNCTIONAL-TYPE-CONFLICT.2, and one for INLINE-FUN.
-  (assert (= 3 (length (sb-disassem::get-code-segments (sb-kernel::fun-code-header #'new-inline-functional-type-conflict.2)))))
-  ;; We should have no type information from the arguments, because
-  ;; the functional is shared.
+  (assert (= 3 (length (sb-disassem::get-code-segments
+                        (sb-kernel:fun-code-header #'new-inline-functional-type-conflict.2)))))
+
   (let ((type (sb-kernel:%simple-fun-type
                (symbol-function 'new-inline-functional-type-conflict.2))))
-    (assert (ctype= type '(function (t) (values t &optional))))))
+    (assert (ctype= type '(function (t) (values (eql a) &optional))))))
 
 (with-test (:name :new-inline-functional-type-conflict.3)
   (ctu:file-compile

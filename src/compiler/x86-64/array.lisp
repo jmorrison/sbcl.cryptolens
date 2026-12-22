@@ -61,18 +61,15 @@
 
 ;;;; allocator for the array header
 
-(define-vop (make-array-header)
+(define-allocator (make-array-header)
   (:translate make-array-header)
-  (:policy :fast-safe)
   (:args (type :scs (any-reg))
          (rank :scs (any-reg)))
   (:arg-types positive-fixnum positive-fixnum)
   (:temporary (:sc any-reg :to :eval) bytes)
   (:temporary (:sc any-reg :to :result) header)
   (:temporary (:sc unsigned-reg) temp)
-  #+gs-seg (:temporary (:sc unsigned-reg :offset 15) thread-tn)
   (:results (result :scs (descriptor-reg) :from :eval))
-  (:node-var node)
   (:generator 13
     (inst lea :dword bytes
           (ea (+ (* array-dimensions-offset n-word-bytes) lowtag-mask)
@@ -84,9 +81,9 @@
     (inst shl :dword header array-rank-position)
     (inst or  :dword header type)
     (inst shr :dword header n-fixnum-tag-bits)
-    (instrument-alloc nil bytes node temp thread-tn)
-    (pseudo-atomic (:thread-tn thread-tn)
-     (allocation type bytes 0 result node temp thread-tn)
+    (instrument-alloc nil bytes temp)
+    (allocating ()
+     (allocation type bytes 0 result temp)
      (storew header result 0 0)
      (inst or :byte result other-pointer-lowtag))))
 
@@ -102,8 +99,7 @@
 (symbol-macrolet ((rank-disp
                     (- (/ array-rank-position n-byte-bits) other-pointer-lowtag)))
 (define-vop ()
-  (:translate %array-rank)
-  (:policy :fast-safe)
+  (:translate array-rank)
   (:args (x :scs (descriptor-reg)))
   (:results (res :scs (unsigned-reg)))
   (:result-types positive-fixnum)
@@ -112,26 +108,13 @@
     (inst inc :byte res)))
 
 (define-vop ()
-  (:translate %array-rank=)
-  (:policy :fast-safe)
+  (:translate array-rank=)
   (:args (array :scs (descriptor-reg)))
   (:info rank)
   (:arg-types * (:constant t))
   (:conditional :e)
   (:generator 2
-    (inst cmp :byte (ea rank-disp array) (encode-array-rank rank))))
-
-(define-vop (array-vectorp simple-type-predicate)
-  ;; SIMPLE-TYPE-PREDICATE says that it takes stack locations, but that's no good.
-  (:args (array :scs (any-reg descriptor-reg)))
-  (:translate vectorp)
-  (:conditional :z)
-  (:info)
-  (:guard (lambda (node)
-            (let ((arg (car (sb-c::combination-args node))))
-              (csubtypep (sb-c::lvar-type arg) (specifier-type 'array)))))
-  (:generator 1
-    (inst cmp :byte (ea rank-disp array) (encode-array-rank 1)))))
+    (inst cmp :byte (ea rank-disp array) (encode-array-rank rank)))))
 
 (define-vop (simple-array-header-of-rank-p type-predicate)
   (:translate sb-c::simple-array-header-of-rank-p)
@@ -212,7 +195,6 @@
 
 (define-vop (check-bound)
   (:translate %check-bound)
-  (:policy :fast-safe)
   (:args (array :scs (descriptor-reg constant))
          (bound :scs (any-reg descriptor-reg)
                 :load-if (not (and (sc-is bound immediate)
@@ -314,12 +296,10 @@
   ;;  "The first argument is a (SIMPLE-ARRAY * (1)), not a SIMPLE-STRING."
   ;; for pretty much any general type-unknown AREF.
   ;; (:note "inline array access")
-  (:translate data-vector-ref-with-offset)
-  (:policy :fast-safe))
+  (:translate data-vector-ref-with-offset))
 (define-vop (dvset)
   ;; (:note "inline array store")
-  (:translate data-vector-set-with-offset)
-  (:policy :fast-safe))
+  (:translate data-vector-set-with-offset))
 
 ;;; variants which affect an entire lispword-sized value.
 ;;; Toplevel macro for ease of viewing the expansion.
@@ -344,7 +324,7 @@
          (let ((ea (ea (- (* (+ ,offset addend) n-word-bytes) ,lowtag)
                            object index (index-scale n-word-bytes index))))
            ,@(when (eq type 'simple-vector)
-               '((emit-gengc-barrier object ea val-temp (vop-nth-arg 2 vop) value)))
+               '((emit-gengc-barrier object ea val-temp (vop-nth-arg 2 vop))))
            (emit-store ea value val-temp
                        ,(not (intersection '(signed-reg unsigned-reg) scs))))))
      (define-vop (,(symbolicate name "-C") dvset)
@@ -365,7 +345,7 @@
          ,@(unless (eq type 'simple-vector) '((unpoison-element object (+ index addend))))
          (let ((ea (ea (- (* (+ ,offset index addend) n-word-bytes) ,lowtag) object)))
            ,@(when (eq type 'simple-vector)
-               '((emit-gengc-barrier object ea val-temp (vop-nth-arg 1 vop) value)))
+               '((emit-gengc-barrier object ea val-temp (vop-nth-arg 1 vop))))
            (emit-store ea value val-temp
                        ,(not (intersection '(signed-reg unsigned-reg) scs)))))))))
 (defmacro def-full-data-vector-frobs (type element-type &rest scs)
@@ -408,7 +388,7 @@
                    (or (eq result-tn left) (eq result-tn right))
                    (or (not (constant-tn-p comparand))
                        (and (tn-sc comparand)
-                            (plausible-signed-imm32-operand-p
+                            (imm32-p
                              (encode-value-if-immediate comparand)))))
           (let* ((new-args (sb-c:reference-tn-list
                             (list (tn-ref-tn (vop-args vop))
@@ -439,7 +419,6 @@
           (encode-value-if-immediate comparand))))
 
 (define-vop (data-vector-ref-with-offset/constant-simple-vector)
-  (:policy :fast-safe)
   (:args (object :scs (constant))
          (index :scs (any-reg)))
   (:temporary (:sc unsigned-reg) array)
@@ -480,17 +459,17 @@
 
 (define-vop (data-vector-set-with-offset/simple-bit-vector)
   (:translate data-vector-set-with-offset)
-  (:policy :fast-safe)
   ;; Arg order is (VECTOR INDEX ADDEND VALUE)
-  (:arg-types simple-bit-vector positive-fixnum (:constant (eql 0)) positive-fixnum)
+  (:arg-types simple-bit-vector tagged-num (:constant (eql 0)) positive-fixnum)
   (:args (bv :scs (descriptor-reg))
-         (index :scs (unsigned-reg (immediate
-                                    (typep (bit-base (floor (tn-value tn) 32)) '(signed-byte 32)))))
+         (index :scs (signed-reg unsigned-reg
+                                 (immediate
+                                  (typep (bit-base (floor (tn-value tn) 32)) '(signed-byte 32)))))
          (value :scs (immediate any-reg signed-reg unsigned-reg control-stack
                                 signed-stack unsigned-stack)))
-  (:temporary (:sc unsigned-reg) word temp)
   (:info addend)
   (:ignore addend)
+  (:temporary (:sc unsigned-reg) word temp)
   (:generator 6
     (unpoison-element bv index)
     (cond ((sc-is value immediate)
@@ -543,10 +522,10 @@
 
 (define-vop (data-vector-ref-with-offset/simple-bit-vector dvref)
   (:args (object :scs (descriptor-reg))
-         (index :scs (unsigned-reg)))
+         (index :scs (signed-reg unsigned-reg)))
   (:info addend)
   (:ignore addend)
-  (:arg-types simple-bit-vector positive-fixnum (:constant (integer 0 0)))
+  (:arg-types simple-bit-vector tagged-num (:constant (integer 0 0)))
   (:temporary (:sc unsigned-reg) temp)
   (:results (result :scs (any-reg)))
   (:result-types positive-fixnum)
@@ -561,13 +540,12 @@
     (inst and :dword result (fixnumize 1))))
 
 (define-vop (data-vector-ref-with-offset/simple-bit-vector-c-eq)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg)))
   (:arg-types simple-bit-vector
               (:constant (integer 0 #x3ffffffff)) (:constant (integer 0 0)))
   (:info index addend)
   (:ignore addend)
-  (:conditional :eq)
+  (:conditional :e)
   (:generator 3
     (multiple-value-bind (byte-index bit) (floor index 8)
       (inst test :byte (ea (+ byte-index
@@ -576,12 +554,11 @@
             (ash 1 bit)))))
 
 (define-vop (data-vector-ref-with-offset/simple-bit-vector-eq)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
-         (index :scs (unsigned-reg)))
+         (index :scs (signed-reg unsigned-reg)))
   (:info addend)
   (:ignore addend)
-  (:arg-types simple-bit-vector positive-fixnum (:constant (integer 0 0)))
+  (:arg-types simple-bit-vector tagged-num (:constant (integer 0 0)))
   (:temporary (:sc unsigned-reg) word)
   (:conditional :nc)
   (:vop-var vop)
@@ -599,10 +576,10 @@
                `(progn
                   (define-vop (,(symbolicate 'data-vector-ref-with-offset/ type) dvref)
                     (:args (object :scs (descriptor-reg))
-                           (index :scs (unsigned-reg)))
+                           (index :scs (signed-reg unsigned-reg)))
                     (:info addend)
                     (:ignore addend)
-                    (:arg-types ,type positive-fixnum (:constant (integer 0 0)))
+                    (:arg-types ,type tagged-num (:constant (integer 0 0)))
                     (:results (result :scs (unsigned-reg) :from (:argument 0)))
                     (:result-types positive-fixnum)
                     (:temporary (:sc unsigned-reg :offset rcx-offset) ecx)
@@ -640,11 +617,11 @@
                           (inst and result ,(1- (ash 1 bits)))))))
                   (define-vop (,(symbolicate 'data-vector-set-with-offset/ type) dvset)
                     (:args (object :scs (descriptor-reg))
-                           (index :scs (unsigned-reg) :target ecx)
+                           (index :scs (signed-reg unsigned-reg) :target ecx)
                            (value :scs (unsigned-reg immediate)))
                     (:info addend)
                     (:ignore addend)
-                    (:arg-types ,type positive-fixnum (:constant (integer 0 0))
+                    (:arg-types ,type tagged-num (:constant (integer 0 0))
                                 positive-fixnum)
                     (:temporary (:sc unsigned-reg) word-index)
                     (:temporary (:sc unsigned-reg) old)
@@ -796,7 +773,7 @@
 
 (define-vop (data-vector-set-with-offset/simple-array-single-float-c dvset)
   (:args (object :scs (descriptor-reg))
-         (value :scs (single-reg)))
+         (value :scs (single-reg fp-immediate)))
   (:info index addend)
   (:arg-types simple-array-single-float (:constant low-index)
               (:constant (constant-displacement other-pointer-lowtag
@@ -804,7 +781,10 @@
               single-float)
   (:generator 4
    (unpoison-element object (+ index addend))
-   (inst movss (float-ref-ea object index addend 4) value)))
+    (if (sc-is value fp-immediate)
+        (inst mov :dword (float-ref-ea object index addend 4)
+              (single-float-bits (tn-value value)))
+        (inst movss (float-ref-ea object index addend 4) value))))
 
 (define-vop (data-vector-ref-with-offset/simple-array-double-float dvref)
   (:args (object :scs (descriptor-reg))
@@ -844,15 +824,18 @@
 
 (define-vop (data-vector-set-with-offset/simple-array-double-float-c dvset)
   (:args (object :scs (descriptor-reg))
-         (value :scs (double-reg)))
+         (value :scs (double-reg (fp-immediate
+                                  (eql (tn-value tn) 0d0)))))
   (:info index addend)
   (:arg-types simple-array-double-float (:constant low-index)
               (:constant (constant-displacement other-pointer-lowtag
                                                 8 vector-data-offset))
               double-float)
   (:generator 19
-   (unpoison-element object (+ index addend))
-   (inst movsd (float-ref-ea object index addend 8) value)))
+    (unpoison-element object (+ index addend))
+    (if (sc-is value fp-immediate)
+        (inst mov :qword (float-ref-ea object index addend 8) 0)
+        (inst movsd (float-ref-ea object index addend 8) value))))
 
 ;;; complex float variants
 
@@ -1064,7 +1047,6 @@
 
 (define-vop (array-atomic-incf/word)
   (:translate %array-atomic-incf/word)
-  (:policy :fast-safe)
   (:args (array :scs (descriptor-reg))
          (index :scs (any-reg))
          (diff :scs (unsigned-reg) :target result))

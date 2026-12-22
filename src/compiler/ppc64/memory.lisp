@@ -12,9 +12,9 @@
 
 (in-package "SB-VM")
 
-(defun emit-gengc-barrier (object cell-address temps &optional value-tn-ref value-tn allocator)
+(defun emit-gengc-barrier (object cell-address temps &optional value-tn-ref allocator)
   (aver (neq (car temps) cell-address)) ; LD would clobber the cell-address
-  (when (require-gengc-barrier-p object value-tn-ref value-tn allocator)
+  (when (require-gengc-barrier-p object value-tn-ref allocator)
     ;; (inst ld (car temps) thread-base-tn (ash thread-card-table-slot word-shift))
     ;; RLIDCL dest, source, (64-rightshift), (64-indexbits)
     (inst rldicl (car temps) (or cell-address object) (- 64 gencgc-card-shift)
@@ -30,7 +30,6 @@
   (:args (object :scs (descriptor-reg)))
   (:results (value :scs (descriptor-reg any-reg)))
   (:variant-vars offset lowtag)
-  (:policy :fast-safe)
   (:generator 4
     (loadw value object offset lowtag)))
 ;;;
@@ -38,11 +37,10 @@
   (:args (object :scs (descriptor-reg))
          (value :scs (descriptor-reg any-reg)))
   (:variant-vars offset lowtag)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:temporary (:sc non-descriptor-reg) t1)
   (:generator 4
-    (emit-gengc-barrier object nil (list t1) (vop-nth-arg 1 vop) value)
+    (emit-gengc-barrier object nil (list t1) (vop-nth-arg 1 vop))
     (storew value object offset lowtag)))
 
 ;;;; Indexed references:
@@ -56,10 +54,9 @@
   (:arg-types * tagged-num *)
   (:temporary (:scs (non-descriptor-reg)) temp)
   (:variant-vars offset lowtag)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 5
-   (emit-gengc-barrier object nil (list temp) (vop-nth-arg 2 vop) value)
+   (emit-gengc-barrier object nil (list temp) (vop-nth-arg 2 vop))
    (sc-case index
     ((immediate)
      (let ((offset (- (ash (+ (tn-value index) offset) word-shift) lowtag)))
@@ -104,7 +101,6 @@
          `((:results (value :scs (any-reg descriptor-reg)))
            (:result-types *)))
      (:variant-vars offset lowtag)
-     (:policy :fast-safe)
      (:generator 5
        (sc-case index
          ((immediate)
@@ -153,7 +149,6 @@
   (:results (result :scs (any-reg descriptor-reg) :from :load))
   (:result-types *)
   (:variant-vars offset lowtag)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 5
     (let ((ea
@@ -167,7 +162,7 @@
                      (inst addi temp index (- (ash offset word-shift) lowtag))))
               (inst add temp object temp)
               temp))))
-      (emit-gengc-barrier object ea (list result temp) (vop-nth-arg 3 vop) new-value))
+      (emit-gengc-barrier object ea (list result temp) (vop-nth-arg 3 vop)))
     (sc-case index
       ((immediate)
        (let ((offset (- (ash (+ (tn-value index) offset) word-shift) lowtag)))

@@ -38,8 +38,7 @@
 ;;; The type declarations should apply, hence under Python's
 ;;; declarations-are-assertions rule, the code should signal a type
 ;;; error. (Except when running interpreted code)
-#+#.(cl:if (cl:eq sb-ext:*evaluator-mode* :compile) '(and) '(or))
-(with-test (:name :loop-type-decl)
+(with-test (:name :loop-type-decl :skipped-on :interpreter)
   (declare (muffle-conditions style-warning))
   (assert (typep (nth-value 1
                             (ignore-errors
@@ -193,7 +192,7 @@
   (setf (gethash 7 ht) 15)
   (assert (= (loop for v fixnum being each hash-key in ht sum v) 8))
   (assert (= (loop for v fixnum being each hash-value in ht sum v) 18))
-  #+#.(cl:if (cl:eq sb-ext:*evaluator-mode* :compile) '(and) '(or))
+  #-interpreter
   (assert-error (loop for v float being each hash-value in ht sum v)
                 type-error))
 
@@ -479,3 +478,14 @@
                      (loop for x in l
                            collect x)))))
           '(values list &optional))))
+
+
+(with-test (:name :loop-in-reverse-by-cddr)
+  (checked-compile-and-assert
+   (:optimize nil)
+   `(lambda (l)
+      (loop for x in (reverse l) by #'cddr collect x))
+   (('(1)) '(1) :test #'equal)
+   (('(1 2)) '(2) :test #'equal)
+   (('(1 2 3)) '(3 1) :test #'equal)
+   (('(1 2 3 4)) '(4 2) :test #'equal)))

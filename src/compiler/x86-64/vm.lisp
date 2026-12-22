@@ -80,22 +80,52 @@
 ;;; shadow memory is pointed to by this register (RAX).
 (defconstant msan-temp-reg-number 0)
 
-;;; The encoding anomaly for r12 makes it a perfect choice for the card table base.
-;;; It will seldom be used with a constant displacement.
-(define-symbol-macro card-table-reg 12)
-(define-symbol-macro gc-card-table-reg-tn r12-tn)
+(export 'card-table-reg)
+(defconstant card-table-reg 12)
+(define-symbol-macro null-tn r12-tn)
 (define-symbol-macro card-index-mask (make-fixup nil :card-table-index-mask))
+
+(defconstant most-positive-fixnum-repr
+  #+sb-xc #.most-positive-fixnum-repr ; or else error "SB-KERNEL:%MASK-FIELD is undefined"
+  #-sb-xc (mask-field (byte 62 1) -1))
+
+(defconstant non-negative-fixnum-mask
+  (ldb (byte 64 0) (lognot most-positive-fixnum-repr)))
+
+(defconstant-eqx +popular-raw-constants+
+    `#(;; disallowed bits to match INDEX type
+       ,(ldb (byte 64 0) (lognot (ash (1- sb-xc:array-dimension-limit) n-fixnum-tag-bits)))
+       #x1FFFFFFFE         ; most-positive uint32_t as a fixnum
+       ,most-positive-fixnum-repr
+       #xFFFFFFFF00000000  ; (MASK-FIELD (BYTE 32 32) -1)
+       ,non-negative-fixnum-mask
+       #x100000000         ; (ASH 1 32)
+       #x3243F6A88858B087  ; for SB-INT:MIX
+       #x10E6D7AF34A204E2  ; "
+       ,(ash 1 63))        ; bits of MOST-NEGATIVE-FIXNUM
+  #'equalp)
+
+(eval-when (:compile-toplevel)
+  ;; Proper alignment of NIL depends on there being an odd number of global raw constants
+  ;; and an even number of words to static-space-end
+  (assert (oddp (length +popular-raw-constants+)))
+  (unless (evenp n-static-trailer-constants) (error "Please check alignment of NIL"))
+  #-sb-safepoint
+  (unless (<= nil-cardtable-disp 127) ; > 1-byte disp to reach card table is undesirable
+    (error "Consider reducing the number of elements in static-space-trailer")))
+
+(defconstant t-nil-offset ; (- NULL-TN THIS) = tagged pointer to T
+  (+ (- list-pointer-lowtag other-pointer-lowtag)
+     (pad-data-block symbol-size) ; size of T in bytes
+     (* (length +popular-raw-constants+) 8)
+     8)) ; additive fuzz factor
+(eval-when (:compile-toplevel :execute)
+  (unless (typep (- t-nil-offset) '(signed-byte 8))
+    (error "Too many raw constants for (&T - &NIL) to be imm8")))
 
 (macrolet ((defreg (name offset size)
              (declare (ignore size))
              `(defconstant ,(symbolicate name "-OFFSET") ,offset))
-           (defregset (name &rest regs)
-             ;; FIXME: this would be DEFCONSTANT-EQX were it not
-             ;; for all the style-warnings about earmuffs on a constant.
-             `(defglobal ,name
-                  (list ,@(mapcar (lambda (name)
-                                    (symbolicate name "-OFFSET"))
-                                  regs))))
            ;; Define general-purpose regs in a more concise way, as we seem
            ;; to (redundantly) want each register's offset for dword and qword
            ;; even though the value of the constant is the same.
@@ -136,47 +166,35 @@
       "R8B" "R9B" "R10B" "R11B" "R12B" "R13B" "R14B" "R15B"
       "AH" "CH" "DH" "BH"))
 
-  ;; floating point registers
-  (defreg float0 0 :float)
-  (defreg float1 1 :float)
-  (defreg float2 2 :float)
-  (defreg float3 3 :float)
-  (defreg float4 4 :float)
-  (defreg float5 5 :float)
-  (defreg float6 6 :float)
-  (defreg float7 7 :float)
-  (defreg float8 8 :float)
-  (defreg float9 9 :float)
-  (defreg float10 10 :float)
-  (defreg float11 11 :float)
-  (defreg float12 12 :float)
-  (defreg float13 13 :float)
-  (defreg float14 14 :float)
-  (defreg float15 15 :float)
-  (defregset *float-regs* float0 float1 float2 float3 float4 float5 float6 float7
-             float8 float9 float10 float11 float12 float13 float14 float15)
-
   ;; registers used to pass arguments
   ;;
   ;; the number of arguments/return values passed in registers
   (defconstant  register-arg-count 3)
   ;; names and offsets for registers used to pass arguments
-  (eval-when (:compile-toplevel :load-toplevel :execute)
-    (defparameter *register-arg-names* '(rdx rdi rsi)))
-  (defregset    *register-arg-offsets* rdx rdi rsi)
+  (defconstant-eqx register-arg-names '(rdi rsi rdx) #'equal)
+  (defregset    *register-arg-offsets* rdi rsi rdx)
   #-win32
   (defregset    *c-call-register-arg-offsets* rdi rsi rdx rcx r8 r9)
   #+win32
   (defregset    *c-call-register-arg-offsets* rcx rdx r8 r9)
-  (defregset *descriptor-args* rdx rdi rsi rbx rcx r8 r9 r10 r14 r15))
+  (defregset *descriptor-args* rdx rdi rsi rbx rcx r8 r9 r10 r14)
+  (defconstant float-reg-count 16))
+
+(defglobal *128-regs* (loop with regs = *qword-regs*
+                            while regs
+                            when (let ((reg (pop regs)))
+                                   (when (eql (1+ reg) (car regs))
+                                     (pop regs)
+                                     reg))
+                            collect it))
 
 ;;;; SB definitions
 
 (!define-storage-bases
-(define-storage-base registers :finite :size 16)
+ (define-storage-base registers :finite :size 16)
 
-(define-storage-base float-registers :finite :size 16)
-
+ (define-storage-base float-registers :finite :size 32)
+ (define-storage-base mask-registers :finite :size 8)
 ;;; Start from 2, for the old RBP (aka OCFP) and return address
 (define-storage-base stack :unbounded :size 2 :size-increment 1)
 (define-storage-base constant :non-packed)
@@ -189,22 +207,7 @@
   ;; non-immediate constants in the constant pool
   (constant constant)
 
-  (fp-single-zero immediate-constant)
-  (fp-double-zero immediate-constant)
-  (fp-complex-single-zero immediate-constant)
-  (fp-complex-double-zero immediate-constant)
-
-  (fp-single-immediate immediate-constant)
-  (fp-double-immediate immediate-constant)
-  (fp-complex-single-immediate immediate-constant)
-  (fp-complex-double-immediate immediate-constant)
-
-  #+sb-simd-pack (int-sse-immediate immediate-constant)
-  #+sb-simd-pack (double-sse-immediate immediate-constant)
-  #+sb-simd-pack (single-sse-immediate immediate-constant)
-  #+sb-simd-pack-256 (int-avx2-immediate immediate-constant)
-  #+sb-simd-pack-256 (double-avx2-immediate immediate-constant)
-  #+sb-simd-pack-256 (single-avx2-immediate immediate-constant)
+  (fp-immediate immediate-constant)
   (immediate immediate-constant)
 
   ;;
@@ -217,6 +220,7 @@
   ;; the non-descriptor stacks
   (signed-stack stack)                  ; (signed-byte 64)
   (unsigned-stack stack)                ; (unsigned-byte 64)
+  (signed-128-stack stack :element-size 2)
   (character-stack stack)               ; non-descriptor characters.
   (sap-stack stack)                     ; System area pointers.
   (single-stack stack)                  ; single-floats
@@ -235,6 +239,14 @@
   (double-avx2-stack stack :element-size 4)
   #+sb-simd-pack-256
   (single-avx2-stack stack :element-size 4)
+  #+sb-simd-pack-512
+  (int-avx512-stack stack :element-size 8)
+  #+sb-simd-pack-512
+  (double-avx512-stack stack :element-size 8)
+  #+sb-simd-pack-512
+  (single-avx512-stack stack :element-size 8)
+  #+sb-simd-pack-512
+  (kmask-stack stack)
 
   ;;
   ;; things that can go in the integer registers
@@ -285,85 +297,116 @@
                 :constant-scs (immediate)
                 :save-p t
                 :alternate-scs (unsigned-stack))
-
+   (signed-128-reg registers
+    :locations #.*128-regs*
+   ; :constant-scs (immediate)
+    :element-size 2
+    :save-p t
+    :alternate-scs (signed-128-stack))
   ;; non-descriptor SINGLE-FLOATs
   (single-reg float-registers
-              :locations #.*float-regs*
-              :constant-scs (fp-single-zero fp-single-immediate)
+              :locations #.(loop for i to 15 collect i)
+              :constant-scs (fp-immediate)
               :save-p t
               :alternate-scs (single-stack))
 
   ;; non-descriptor DOUBLE-FLOATs
   (double-reg float-registers
-              :locations #.*float-regs*
-              :constant-scs (fp-double-zero fp-double-immediate)
+              :locations #.(loop for i to 15 collect i)
+              :constant-scs (fp-immediate)
               :save-p t
               :alternate-scs (double-stack))
 
   (complex-single-reg float-registers
-                      :locations #.*float-regs*
-                      :constant-scs (fp-complex-single-zero fp-complex-single-immediate)
+                      :locations #.(loop for i to 15 collect i)
+                      :constant-scs (fp-immediate)
                       :save-p t
                       :alternate-scs (complex-single-stack))
 
   (complex-double-reg float-registers
-                      :locations #.*float-regs*
-                      :constant-scs (fp-complex-double-zero fp-complex-double-immediate)
+                      :locations #.(loop for i to 15 collect i)
+                      :constant-scs (fp-immediate)
                       :save-p t
                       :alternate-scs (complex-double-stack))
 
   ;; temporary only
   #+sb-simd-pack
   (sse-reg float-registers
-           :locations #.*float-regs*)
+           :locations #.(loop for i to 15 collect i))
   ;; regular values
   #+sb-simd-pack
   (int-sse-reg float-registers
-               :locations #.*float-regs*
-               :constant-scs (int-sse-immediate)
+               :locations #.(loop for i to 15 collect i)
+               :constant-scs (fp-immediate)
                :save-p t
                :alternate-scs (int-sse-stack))
   #+sb-simd-pack
   (double-sse-reg float-registers
-                  :locations #.*float-regs*
-                  :constant-scs (double-sse-immediate)
+                  :locations #.(loop for i to 15 collect i)
+                  :constant-scs (fp-immediate)
                   :save-p t
                   :alternate-scs (double-sse-stack))
   #+sb-simd-pack
   (single-sse-reg float-registers
-                  :locations #.*float-regs*
-                  :constant-scs (single-sse-immediate)
+                  :locations #.(loop for i to 15 collect i)
+                  :constant-scs (fp-immediate)
                   :save-p t
                   :alternate-scs (single-sse-stack))
-  (ymm-reg float-registers :locations #.*float-regs*)
-  ;; These next 3 should probably be named to YMM-{INT,SINGLE,DOUBLE}-REG
-  ;; but I think there are 3rd-party libraries that expect these names.
   #+sb-simd-pack-256
   (int-avx2-reg float-registers
-               :locations #.*float-regs*
-               :constant-scs (int-avx2-immediate)
+               :locations #.(loop for i to 15 collect i)
+               :constant-scs (fp-immediate)
                :save-p t
                :alternate-scs (int-avx2-stack))
   #+sb-simd-pack-256
   (double-avx2-reg float-registers
-                  :locations #.*float-regs*
-                  :constant-scs (double-avx2-immediate)
+                  :locations #.(loop for i to 15 collect i)
+                  :constant-scs (fp-immediate)
                   :save-p t
                   :alternate-scs (double-avx2-stack))
   #+sb-simd-pack-256
   (single-avx2-reg float-registers
-                  :locations #.*float-regs*
-                  :constant-scs (single-avx2-immediate)
+                  :locations #.(loop for i to 15 collect i)
+                  :constant-scs (fp-immediate)
                   :save-p t
                   :alternate-scs (single-avx2-stack))
+  ;; ZMM SCs use all 32 registers (16-31 require EVEX encoding)
+  #+sb-simd-pack-512
+  (int-avx512-reg float-registers
+                  :locations #.(loop for i to 31 collect i)
+                  :constant-scs (fp-immediate)
+                  :save-p t
+                  :alternate-scs (int-avx512-stack))
+  #+sb-simd-pack-512
+  (double-avx512-reg float-registers
+                     :locations #.(loop for i to 31 collect i)
+                     :constant-scs (fp-immediate)
+                     :save-p t
+                     :alternate-scs (double-avx512-stack))
+  #+sb-simd-pack-512
+  (single-avx512-reg float-registers
+                     :locations #.(loop for i to 31 collect i)
+                     :constant-scs (fp-immediate)
+                     :save-p t
+                     :alternate-scs (single-avx512-stack))
+  #+sb-simd-pack-512
+  (mask-reg          mask-registers
+                     ;; k0 is special meaning "no masking", so we can't schedule those regs for
+                     ;; normal ops. I am not sure how to best model it, this is the simplest try
+                     :locations #.(loop for i from 1 to 7 collect i)
+                     :constant-scs (fp-immediate)
+                     :save-p t
+                     :alternate-scs (kmask-stack))
 
-  (catch-block stack :element-size catch-block-size)
-  (unwind-block stack :element-size unwind-block-size)))
+ (catch-block stack :element-size catch-block-size)
+ (unwind-block stack :element-size unwind-block-size)))
 
 (defparameter *qword-sc-names*
   '(any-reg descriptor-reg sap-reg signed-reg unsigned-reg control-stack
     signed-stack unsigned-stack sap-stack single-stack
-    character-reg character-stack constant))
+    character-reg character-stack constant
+    #+sb-simd-pack-512 mask-reg
+    #+sb-simd-pack-512 kmask-stack))
 ;;; added by jrd. I guess the right thing to do is to treat floats
 ;;; as a separate size...
 ;;;
@@ -377,7 +420,15 @@
                                  int-sse-stack single-sse-stack double-sse-stack))
 #+sb-simd-pack-256
 (defparameter *hword-sc-names* '(ymm-reg int-avx2-reg single-avx2-reg double-avx2-reg
-                                   int-avx2-stack single-avx2-stack double-avx2-stack))
+                                 int-avx2-stack single-avx2-stack
+                                 double-avx2-stack))
+#+sb-simd-pack-512
+(defparameter *zword-sc-names* '(int-avx512-reg
+                                 single-avx512-reg
+                                 double-avx512-reg
+                                 int-avx512-stack
+                                 single-avx512-stack
+                                 double-avx512-stack))
 ) ; EVAL-WHEN
 (!define-storage-classes
   . #.(mapcar (lambda (class-spec)
@@ -387,6 +438,8 @@
                           (#.*oword-sc-names*   :oword)
                           #+sb-simd-pack-256
                           (#.*hword-sc-names*   :hword)
+                          #+sb-simd-pack-512
+                          (#.*zword-sc-names*   :zword)
                           (#.*qword-sc-names*   :qword)
                           (#.*float-sc-names*   :float)
                           (#.*double-sc-names*  :double)
@@ -400,39 +453,39 @@
              `(progn
                 ,@(map 'list
                        (lambda (reg-name)
-                         `(define-load-time-global ,(symbolicate reg-name "-TN")
-                              (make-random-tn :kind :normal
-                                              :sc (sc-or-lose ',sc-name)
-                                              :offset ,(incf i))))
+                         `(defconstant-eqx ,(symbolicate reg-name "-TN")
+                              (make-random-tn (sc-or-lose ',sc-name) ,(incf i))
+                            #'constantly-t))
                        (symbol-value name-array))))
            (def-fpr-tns (sc-name &rest reg-names)
              (collect ((forms))
                (dolist (reg-name reg-names `(progn ,@(forms)))
                  (let ((tn-name (symbolicate reg-name "-TN"))
                        (offset-name (symbolicate reg-name "-OFFSET")))
-                   (forms `(define-load-time-global ,tn-name
-                               (make-random-tn :kind :normal
-                                               :sc (sc-or-lose ',sc-name)
-                                               :offset ,offset-name))))))))
+                   (forms `(defconstant-eqx ,tn-name
+                               (make-random-tn (sc-or-lose ',sc-name) ,offset-name)
+                             #'constantly-t)))))))
   (def-gpr-tns unsigned-reg +qword-register-names+)
   ;; RIP is not an addressable register, but this global var acts as
   ;; a moniker for it in an effective address so that the EA structure
   ;; does not need to accept a symbol (such as :RIP) for the base reg.
   ;; Because there is no :OFFSET, unanticipated use will be caught.
-  (define-load-time-global rip-tn
-      (make-random-tn :kind :normal :sc (sc-or-lose 'unsigned-reg)))
-  (def-fpr-tns single-reg
-      float0 float1 float2 float3 float4 float5 float6 float7
-      float8 float9 float10 float11 float12 float13 float14 float15))
+  (defconstant-eqx rip-tn
+      (make-random-tn (sc-or-lose 'unsigned-reg) nil)
+    #'constantly-t))
 
 ;;; Return true if THING is a general-purpose register TN.
 (defun gpr-tn-p (thing)
   (and (tn-p thing)
        (eq (sb-name (sc-sb (tn-sc thing))) 'registers)))
-;;; Return true if THING is an XMM register TN.
-(defun xmm-tn-p (thing)
+
+;;; Return true if THING is a TN in the FLOAT-REGISTERS storage base.  This
+;;; includes XMM, YMM, ZMM SIMD registers, but also scalar float, double and
+;;; complex float/double, but does not include mask registers.
+(defun float-tn-p (thing)
   (and (tn-p thing)
        (eq (sb-name (sc-sb (tn-sc thing))) 'float-registers)))
+
 ;;; Return true if THING is on the stack (in whatever storage class).
 (defun stack-tn-p (thing)
   (and (tn-p thing)
@@ -447,11 +500,12 @@
 (define-load-time-global *register-arg-tns*
   (mapcar (lambda (register-arg-name)
             (symbol-value (symbolicate register-arg-name "-TN")))
-          *register-arg-names*))
+          register-arg-names))
 
 ;;; If value can be represented as an immediate constant, then return
 ;;; the appropriate SC number, otherwise return NIL.
 (defun immediate-constant-sc (value)
+  (declare (notinline sb-c::producing-fasl-file))
   (typecase value
     ((or (integer #.most-negative-fixnum #.most-positive-fixnum)
          character)
@@ -460,74 +514,96 @@
      (when (or (static-symbol-p value)
                ;; The cross-compiler always uses immobile-space if it exists.
                #+(and immobile-space sb-xc-host) t
-               ;; With #+immobile-symbols, all interned symbols are in immobile-space.
-               #+immobile-symbols (sb-xc:symbol-package value)
+               ;; With either of these two features, all interned symbols are
+               ;; as-if static
+               #+(or permgen immobile-symbols) (sb-xc:symbol-package value)
                #-sb-xc-host
                (if (immobile-space-obj-p value)
                    (or (= (generation-of value) +pseudo-static-generation+)
                        ;; If compiling to memory, the symbol's address alone suffices.
-                       (locally (declare (notinline sb-c::producing-fasl-file))
-                         (not (sb-c::producing-fasl-file))))))
+                       (not (sb-c::producing-fasl-file)))))
        immediate-sc-number))
     #+compact-instance-header (layout immediate-sc-number)
-    (single-float
-       (if (eql value $0f0) fp-single-zero-sc-number fp-single-immediate-sc-number))
-    (double-float
-       (if (eql value $0d0) fp-double-zero-sc-number fp-double-immediate-sc-number))
-    ((complex single-float)
-       (if (eql value (complex $0f0 $0f0))
-            fp-complex-single-zero-sc-number
-            fp-complex-single-immediate-sc-number))
-    ((complex double-float)
-       (if (eql value (complex $0d0 $0d0))
-            fp-complex-double-zero-sc-number
-            fp-complex-double-immediate-sc-number))
+    ((or float (complex float)
+         #+(and sb-simd-pack (not sb-xc-host)) simd-pack
+         #+(and sb-simd-pack-256 (not sb-xc-host)) simd-pack-256
+         #+(and sb-simd-pack-512 (not sb-xc-host)) simd-pack-512
+         #+(and sb-simd-pack-512 (not sb-xc-host)) simd-pack-512-mask)
+     fp-immediate-sc-number)
     ;; This case has to follow the numeric cases because proxy floating-point numbers
     ;; are host structs. Or we could implement and use something like SB-XC:TYPECASE
     (structure-object
      (when (eq value sb-lockless:+tail+)
        immediate-sc-number))
-    #+(and sb-simd-pack (not sb-xc-host))
-    (simd-pack
-     (typecase value
-       ((simd-pack double-float) double-sse-immediate-sc-number)
-       ((simd-pack single-float) single-sse-immediate-sc-number)
-       (t int-sse-immediate-sc-number)))
-    #+(and sb-simd-pack-256 (not sb-xc-host))
-    (simd-pack-256
-     (typecase value
-       ((simd-pack-256 double-float) double-avx2-immediate-sc-number)
-       ((simd-pack-256 single-float) single-avx2-immediate-sc-number)
-       (t int-avx2-immediate-sc-number)))))
+    ((simple-string 0) ; Reference static empty string only when compiling to file
+     ;; or, if compiling to memory, the string is EQ to a baked-in static string,
+     ;; otherwise CLHS 3.2.4 is potentially violated
+     (when (or (sb-c::producing-fasl-file)
+               #-sb-xc-host (and (eq (heap-allocated-p value) :static)
+                                 (< (get-lisp-obj-address value)
+                                    (get-lisp-obj-address sb-lockless:+tail+))))
+       immediate-sc-number))))
 
 (defun boxed-immediate-sc-p (sc)
   (eql sc immediate-sc-number))
 
+(defstruct (nil-relative (:constructor nil-relative (disp)) (:copier nil))
+  (disp 0 :read-only t))
+
+(defconstant lflist-tail-value-nil-offset
+  (+ (- nil-value-offset) ; go back to the start of static space
+     ;; Skip over all static symbols except T which isn't in low static space
+     (* (1- (length +static-symbols+)) (pad-data-block symbol-size))
+     (ash 258 word-shift) ; **PRIMITIVE-OBJECT-LAYOUTS**
+     (ash 6 word-shift) ; 0-length simple-base-string and simple-character-string
+     instance-pointer-lowtag))
+
+(define-symbol-macro offset-of-static-simple-base-string-0
+    (+ lflist-tail-value-nil-offset (- instance-pointer-lowtag)
+       (ash -4 word-shift) other-pointer-lowtag))
+(define-symbol-macro offset-of-static-simple-ucs4-string-0
+    (+ lflist-tail-value-nil-offset (- instance-pointer-lowtag)
+       (ash -6 word-shift) other-pointer-lowtag))
+
+;;; Return the bits (descriptor or raw as specified) representing the CPU's
+;;; view of TN which is in the IMMEDIATE storage class. If the bits can only
+;;; be determined at load time, as with immobile layouts and symbols,
+;;; then return an absolute fixup which will get replaced by the bits.
+(defun immediate-tn-repr (tn &optional (tag t))
+  (let ((val (tn-value tn)))
+    (etypecase val
+      (integer  (if tag (fixnumize val) val))
+      (symbol (cond ((not val) null-tn)
+                    ((static-symbol-p val) (nil-relative (static-symbol-offset val)))
+                    (t (make-fixup val :immobile-symbol))))
+      #+(or immobile-space permgen)
+      (layout (make-fixup val :layout))
+      (character (if tag
+                     (logior (ash (char-code val) n-widetag-bits)
+                             character-widetag)
+                     (char-code val)))
+      (single-float
+       (let ((bits (single-float-bits val)))
+         (if tag
+             (dpb bits (byte 32 32) single-float-widetag)
+             bits)))
+      ((simple-string 0)
+       ;; objects following static symbols in memory:
+       ;;    (simple-character-string 0)
+       ;;    (simple-base-string 0)
+       ;;    lockfree list tail
+       (if (sb-xc:typep val 'base-string)
+           (nil-relative offset-of-static-simple-base-string-0)
+           (nil-relative offset-of-static-simple-ucs4-string-0)))
+      (structure-object
+       (if (eq val sb-lockless:+tail+)
+           (progn (aver tag) (nil-relative lflist-tail-value-nil-offset))
+           (bug "immediate structure-object ~S" val))))))
+
+;;; Return the bits of TN's representation if it has immediate SC,
+;;; otherwise return TN exactly as-is.
 (defun encode-value-if-immediate (tn &optional (tag t))
-  (if (sc-is tn immediate)
-      (let ((val (tn-value tn)))
-        (etypecase val
-          (integer  (if tag (fixnumize val) val))
-          (symbol   (if (static-symbol-p val)
-                        (+ nil-value (static-symbol-offset val))
-                        (make-fixup val :immobile-symbol)))
-          #+(or immobile-space permgen)
-          (layout
-           (make-fixup val :layout))
-          (character (if tag
-                         (logior (ash (char-code val) n-widetag-bits)
-                                 character-widetag)
-                         (char-code val)))
-          (single-float
-           (let ((bits (single-float-bits val)))
-             (if tag
-                 (dpb bits (byte 32 32) single-float-widetag)
-                 bits)))
-          (structure-object
-           (if (eq val sb-lockless:+tail+)
-               (progn (aver tag) (+ static-space-start lockfree-list-tail-value-offset))
-               (bug "immediate structure-object ~S" val)))))
-      tn))
+  (if (sc-is tn immediate) (immediate-tn-repr tn tag) tn))
 
 ;;;; miscellaneous function call parameters
 
@@ -553,7 +629,7 @@
   (* (frame-word-offset index) n-word-bytes))
 
 ;;; This is used by the debugger.
-(defconstant single-value-return-byte-offset 3)
+(defconstant single-value-return-byte-offset 0)
 
 ;;; This function is called by debug output routines that want a pretty name
 ;;; for a TN's location. It returns a thing that can be printed with PRINC.
@@ -564,19 +640,25 @@
          (offset (tn-offset tn)))
     (ecase sb
       (registers
-       (concatenate 'string
-                    (reg-name (tn-reg tn))
-                    (case (sc-name (tn-sc tn))
-                      (descriptor-reg "(d)")
-                      (any-reg "(a)")
-                      (unsigned-reg "(u)")
-                      (signed-reg "(s)")
-                      (sap-reg "(p)")
-                      (t "(?)"))))
+       (if (sc-is tn signed-128-reg)
+           (multiple-value-bind (lo hi) (128-reg-parts tn)
+             (format nil "~a/~a (s128)"
+                     (reg-name (tn-reg lo))
+                     (reg-name (tn-reg hi))))
+           (concatenate 'string
+                        (reg-name (tn-reg tn))
+                        (case (sc-name (tn-sc tn))
+                          (descriptor-reg "(d)")
+                          (any-reg "(a)")
+                          (unsigned-reg "(u)")
+                          (signed-reg "(s)")
+                          (sap-reg "(p)")
+                          (t "(?)")))))
       (float-registers (format nil "FLOAT~D" offset))
       (stack (format nil "S~D" offset))
       (constant (format nil "Const~D" offset))
       (immediate-constant "Immed")
+      (mask-registers (format nil "K~D" offset))
       (noise (symbol-name (sc-name sc))))))
 
 (defconstant nargs-offset rcx-offset)
@@ -597,7 +679,7 @@
     ;; These locations are not saved by WITH-REGISTERS-PRESERVED
     ;; because Lisp can't treat them as general purpose.
     ;; By design they are also (i.e. must be) nonvolatile aross C call.
-    (aver (not (logbitp 12 locs)))
+    (aver (not (logbitp card-table-reg locs)))
     #-gs-seg (aver (not (logbitp 13 locs)))))
 
 #+sb-xc-host
@@ -607,3 +689,28 @@
 #+nil
 (define-cond-sc 32-bit-immediate immediate
   (typep (tn-value tn) '(signed-byte 32)))
+
+(defmacro sb-impl::symbol-allocator-macro (kind name)
+  (declare (ignorable kind))
+  #+permgen
+  `(truly-the symbol (if (eql ,kind 0) ; uninterned
+                         (sb-vm::%alloc-symbol ,name)
+                         (allocate-permgen-symbol ,name)))
+  #-permgen
+  `(truly-the symbol
+          ;; If no immobile-space, easy: all symbols go in dynamic-space
+          #-immobile-space (sb-vm::%alloc-symbol ,name)
+          ;; If #+immobile-symbols, then uninterned symbols go in dynamic space, but
+          ;; interned symbols go in immobile space. Good luck IMPORTing an uninterned symbol-
+          ;; it'll work at least superficially, but if used as a code constant, the symbol's
+          ;; address may violate the assumption that it's an imm32 operand.
+          #+immobile-symbols
+          (if (eql ,kind 0) (sb-vm::%alloc-symbol ,name) (sb-vm::%alloc-immobile-symbol ,name))
+          #+(and immobile-space (not immobile-symbols))
+          (if (or (eql ,kind 1) ; keyword
+                  (and (eql ,kind 2) ; random interned symbol
+                       (plusp (length ,name))
+                       (char= (char ,name 0) #\*)
+                       (char= (char ,name (1- (length ,name))) #\*)))
+              (sb-vm::%alloc-immobile-symbol ,name)
+              (sb-vm::%alloc-symbol ,name))))

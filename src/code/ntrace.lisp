@@ -14,6 +14,87 @@
 ;;; FIXME: Why, oh why, doesn't the SB-DEBUG package use the SB-DI
 ;;; package? That would let us get rid of a whole lot of stupid
 ;;; prefixes..
+
+(defvar *trace-indentation-step* 2
+  "The increase in trace indentation at each call level.")
+
+(defvar *max-trace-indentation* 40
+  "If the trace indentation exceeds this value, then indentation restarts
+at 0.")
+
+(defvar *trace-encapsulate-default* t
+  "The default value for the :ENCAPSULATE option to TRACE.")
+
+(defvar *trace-report-default* 'trace
+  "The default value for the :REPORT option to TRACE.")
+
+
+;;;; internal state
+
+;;; a hash table that maps each traced function to the TRACE-INFO. The
+;;; entry for a closure is the shared function entry object. The entry
+;;; for a method is a (CL:METHOD name qualifiers* (specializers*))
+;;; list.
+(define-load-time-global *traced-funs*
+    (make-hash-table :test 'equal :synchronized t))
+
+;;; a hash-table that maps the name of outer functions to local
+;;; functions keys in the *TRACED-FUNS* hash-table, e.g.: NAME-X ->
+;;; ((NAME-Y :IN NAME-X) (NAME-Z :IN NAME-X)).
+(define-load-time-global *traced-locals*
+    (make-hash-table :test 'equal :synchronized t))
+
+(deftype trace-report-type ()
+  '(or symbol function))
+
+;;; A TRACE-INFO object represents all the information we need to
+;;; trace a given function.
+(defstruct (trace-info
+             (:print-object (lambda (x stream)
+                              (print-unreadable-object (x stream :type t)
+                                (prin1 (trace-info-what x) stream)))))
+  ;; the original representation of the thing traced
+  (what nil :type (or function cons symbol))
+  ;; Is tracing to be done by encapsulation rather than breakpoints?
+  ;; T implies NAMED.
+  (encapsulated *trace-encapsulate-default*)
+  ;; Has this trace been untraced?
+  (untraced nil)
+  ;; breakpoints we set up to trigger tracing
+  (start-breakpoint nil :type (or sb-di:breakpoint null))
+  (end-breakpoint nil :type (or sb-di:breakpoint null))
+  ;; the list of function names for WHEREIN, or NIL if unspecified
+  (wherein nil :type list)
+  ;; should we trace methods given a generic function to trace?
+  (methods nil)
+
+  ;; The following slots represent the forms that we are supposed to
+  ;; evaluate on each iteration. Each form is represented by a cons
+  ;; (Form . Function), where the Function is the cached result of
+  ;; coercing Form to a function. Forms which use the current
+  ;; environment are converted with PREPROCESS-FOR-EVAL, which gives
+  ;; us a one-arg function. Null environment forms also have one-arg
+  ;; functions, but the argument is ignored. NIL means unspecified
+  ;; (the default.)
+
+  ;; report type
+  (report *trace-report-default* :type trace-report-type)
+  ;; current environment forms
+  (condition nil)
+  (break nil)
+  ;; List of current environment forms
+  (print () :type list)
+  ;; null environment forms
+  (condition-after nil)
+  (break-after nil)
+  ;; list of null environment forms
+  (print-after () :type list))
+(!set-load-form-method trace-info (:target))
+
+;;; This variable is used to discourage infinite recursions when some
+;;; trace action invokes a function that is itself traced. In this
+;;; case, we quietly ignore the inner tracing.
+(defvar *in-trace* nil)
 
 ;;;; utilities
 
@@ -70,7 +151,9 @@
        (cond ((not valid)
               (warn "~S is not a valid function name, not tracing." x))
              ((fboundp x)
-              (values (or definition (fdefinition x)) block-name :function))
+              (values (sb-ext:unencapsulated-function
+                       (or definition (fdefinition x)))
+                      block-name :function))
              (t
               (warn "~/sb-ext:print-symbol-with-prefix/ is ~
                     undefined, not tracing." x)))))))
@@ -231,7 +314,6 @@
                  (*in-trace* t))
              (case (trace-info-report info)
                (trace
-                (fresh-line)
                 (print-trace-indentation)
                 (if (trace-info-encapsulated info)
                     (prin1 `(,(trace-info-what info)
@@ -249,6 +331,7 @@
                              hook-args
                              (nth-value 1 (frame-call frame))))
                 (apply #'trace-print-unadorned frame (trace-info-print info) hook-args)))
+             (fresh-line *trace-output*)
              (write-sequence (get-output-stream-string *standard-output*)
                              *trace-output*)
              (finish-output *trace-output*))
@@ -277,7 +360,8 @@
                  (or (cdr entry)
                      (let ((cond (trace-info-condition-after info)))
                        (and cond (apply #'funcall (cdr cond) frame values)))))
-        (let ((*current-level-in-print* 0)
+        (let ((*print-readably* nil)
+              (*current-level-in-print* 0)
               (*standard-output* (make-string-output-stream))
               (*in-trace* t))
           (case (trace-info-report info)
@@ -358,6 +442,30 @@
                        (if (eq vals non-local-exit) nil vals)
                        nil))
             (values-list vals)))))))
+
+;;; Want to avoid a redef warning, but can't fmakunbound this for
+;;; even a second, or you'll lose big.
+(defun maybe-trace-method (gf method fun fmf-p)
+  (let ((m-name (when (plusp (hash-table-count sb-debug::*traced-funs*))
+                  ;; FIXME: We no longer need this test for bootstrap
+                  ;; reasons, but rather that a bunch of tests fail
+                  ;; without this test. Why?
+                  (sb-pcl::method-trace-name gf method))))
+    (when m-name
+      (retrace-local-funs m-name))
+    (let ((info (when m-name
+                  (or (gethash m-name *traced-funs*)
+                      (let ((gf-info (gethash (or (sb-mop:generic-function-name gf) gf)
+                                              *traced-funs*)))
+                        (when (and gf-info (trace-info-methods gf-info))
+                          (let ((copy (copy-structure gf-info)))
+                            (setf (trace-info-what copy) m-name)
+                            copy)))))))
+      (if info
+          (lambda (&rest args)
+            (apply #'trace-method-call info fun fmf-p args))
+          fun))))
+(setf (symbol-function 'sb-pcl::maybe-trace-method) #'maybe-trace-method)
 
 ;;; Trace one function according to the specified options. We copy the
 ;;; trace info (it was a quoted constant), fill in the functions, and
@@ -539,7 +647,7 @@
             (error "unknown TRACE option: ~S" name))
            ((stringp name)
             (let ((package (find-undeleted-package-or-lose name)))
-              (do-all-symbols (symbol (find-package name))
+              (do-symbols (symbol package)
                 (when (eql package (symbol-package symbol))
                   (when (and (fboundp symbol)
                              (not (macro-function symbol))
@@ -570,25 +678,26 @@
         collect (trace-info-what x)))
 
 (defmacro trace (&rest specs)
-  "TRACE {Option Global-Value}* {Name {Option Value}*}*
+  "TRACE `{Option Global-Value}* {Name {Option Value}*}*`
 
 TRACE is a debugging tool that provides information when specified
 functions are called. In its simplest form:
 
-       (TRACE NAME-1 NAME-2 ...)
+    (TRACE NAME-1 NAME-2 ...)
 
 The NAMEs are not evaluated. Each may be one of the following:
-  * SYMBOL, denoting a function or macro.
-  * FNAME, a valid function name, denoting a function.
-  * (METHOD FNAME QUALIFIERS* (SPECIALIZERS*)) denoting a method.
-  * (COMPILER-MACRO SYMBOL) denoting a compiler macro.
-  * (LABELS FNAME :IN OUTER-NAME) or (FLET FNAME :IN OUTER-NAME)
-    denoting a local function where OUTER-NAME may be any of the
-    previous names for functions, macros, methods or compiler macros.
-    Tracing local functions may require DEBUG policy 3 to inhibit
-    inlining.
-  * STRING denoting all functions fbound to symbols whose home package
-    is the package with the given name.
+
+- SYMBOL, denoting a function or macro.
+- FNAME, a valid function name, denoting a function.
+- `(METHOD FNAME QUALIFIERS* (SPECIALIZERS*))` denoting a method.
+- `(COMPILER-MACRO SYMBOL)` denoting a compiler macro.
+- `(LABELS FNAME :IN OUTER-NAME)` or `(FLET FNAME :IN OUTER-NAME)`
+  denoting a local function where `OUTER-NAME` may be any of the
+  previous names for functions, macros, methods or compiler macros.
+  Tracing local functions may require DEBUG policy 3 to inhibit
+  inlining.
+- STRING denoting all functions fbound to symbols whose home package
+  is the package with the given name.
 
 Options allow modification of the default behavior. Each option is a
 pair of an option keyword and a value form. Global options are
@@ -604,69 +713,76 @@ ANSI Common Lisp behavior of TRACE.)
 
 The following options are defined:
 
-   :REPORT Report-Type
-       If Report-Type is TRACE (the default) then information is
-       reported by printing immediately. If Report-Type is NIL, then
-       the only effect of the trace is to execute other
-       options (e.g. PRINT or BREAK). Otherwise, Report-Type is
-       treated as a function designator and, for each trace event,
-       funcalled with 5 arguments: trace depth (a non-negative
-       integer), a function name or a function object, a
-       keyword (:ENTER, :EXIT or :NON-LOCAL-EXIT), a stack frame, and
-       a list of values (arguments or return values).
+- :REPORT `<report-type>`
 
-   :CONDITION Form
-   :CONDITION-AFTER Form
-   :CONDITION-ALL Form
-       If :CONDITION is specified, then TRACE does nothing unless Form
-       evaluates to true at the time of the call. :CONDITION-AFTER is
-       similar, but suppresses the initial printout, and is tested when the
-       function returns. :CONDITION-ALL tries both before and after.
+    If `REPORT-TYPE` is TRACE (the default) then information is
+    reported by printing immediately. If `REPORT-TYPE` is NIL, then
+    the only effect of the trace is to execute other options (e.g.
+    PRINT or BREAK). Otherwise, `REPORT-TYPE` is treated as a function
+    designator and, for each trace event, funcalled with 5 arguments:
+    trace depth (a non-negative integer), a function name or a
+    function object, a keyword (:ENTER, :EXIT or :NON-LOCAL-EXIT), a
+    stack frame, and a list of values (arguments or return values).
 
-   :BREAK Form
-   :BREAK-AFTER Form
-   :BREAK-ALL Form
-       If specified, and Form evaluates to true, then the debugger is invoked
-       at the start of the function, at the end of the function, or both,
-       according to the respective option.
+- :CONDITION `<form>`
+- :CONDITION-AFTER `<form>`
+- :CONDITION-ALL `<form>`
 
-   :PRINT Form
-   :PRINT-AFTER Form
-   :PRINT-ALL Form
-       In addition to the usual printout, the result of evaluating Form is
-       printed at the start of the function, at the end of the function, or
-       both, according to the respective option. Multiple print options cause
-       multiple values to be printed.
+    If :CONDITION is specified, then TRACE does nothing unless `FORM`
+    evaluates to true at the time of the call. :CONDITION-AFTER is
+    similar, but suppresses the initial printout, and is tested when
+    the function returns. :CONDITION-ALL tries both before and after.
 
-   :WHEREIN Names
-       If specified, Names is a function name or list of names. TRACE does
-       nothing unless a call to one of those functions encloses the call to
-       this function (i.e. it would appear in a backtrace.)  Anonymous
-       functions have string names like \"DEFUN FOO\".
+- :BREAK `<form>`
+- :BREAK-AFTER `<form>`
+- :BREAK-ALL `<form>`
 
-   :ENCAPSULATE {:DEFAULT | T | NIL}
-       If T, the default, tracing is done via encapsulation (redefining the
-       function name) rather than by modifying the function.  :DEFAULT is
-       not the default, but means to use encapsulation for interpreted
-       functions and funcallable instances, breakpoints otherwise. When
-       encapsulation is used, forms are *not* evaluated in the function's
-       lexical environment, but SB-DEBUG:ARG can still be used.
+    If specified, and `FORM` evaluates to true, then the debugger is
+    invoked at the start of the function, at the end of the function,
+    or both, according to the respective option.
 
-   :METHODS {T | NIL}
-       If T, any function argument naming a generic function will have its
-       methods traced in addition to the generic function itself.
+- :PRINT `<form>`
+- :PRINT-AFTER `<form>`
+- :PRINT-ALL `<form>`
 
-   :FUNCTION Function-Form
-       This is a not really an option, but rather another way of specifying
-       what function to trace. The Function-Form is evaluated immediately,
-       and the resulting function is traced.
+    In addition to the usual printout, the result of evaluating `FORM`
+    is printed at the start of the function, at the end of the
+    function, or both, according to the respective option. Multiple
+    print options cause multiple values to be printed.
+
+- :WHEREIN `<names>`
+
+    If specified, `NAMES` is a function name or list of names. TRACE
+    does nothing unless a call to one of those functions encloses the
+    call to this function (i.e. it would appear in a backtrace.)
+    Anonymous functions have string names like \"DEFUN FOO\".
+
+- :ENCAPSULATE {:DEFAULT | T | NIL}
+
+    If T, the default, tracing is done via encapsulation (redefining
+    the function name) rather than by modifying the function. :DEFAULT
+    is not the default but means to use encapsulation for interpreted
+    functions and funcallable instances, breakpoints otherwise. When
+    encapsulation is used, forms are *not* evaluated in the function's
+    lexical environment, but SB-DEBUG:ARG can still be used.
+
+- :METHODS {T | NIL}
+
+    If T, any function argument naming a generic function will have
+    its methods traced in addition to the generic function itself.
+
+- :FUNCTION `<function-form>`
+
+    This is a not really an option but rather another way of
+    specifying what function to trace. The `FUNCTION-FORM` is
+    evaluated immediately, and the resulting function is traced.
 
 :CONDITION, :BREAK and :PRINT forms are evaluated in a context which
 mocks up the lexical environment of the called function, so that
 SB-DEBUG:VAR and SB-DEBUG:ARG can be used.
-The -AFTER and -ALL forms can use also use SB-DEBUG:ARG. In forms
-which are evaluated after the function call, (SB-DEBUG:ARG N) returns
-the N-th value returned by the function."
+The `*-AFTER` and `*-ALL` forms can use also use SB-DEBUG:ARG. In forms
+which are evaluated after the function call, `(SB-DEBUG:ARG N)` returns
+the `N`th value returned by the function."
   (if specs
       (expand-trace specs)
       '(%list-traced-funs)))
@@ -788,7 +904,7 @@ functions when called with no arguments."
 ;;;   +-------------------------+
 
 (defun compile-funobj-encapsulation (wrapper info actual-fun)
-  #+(or x86 x86-64)
+  #+(or ppc64 x86 x86-64)
   (let ((code
          ;; Don't actually "compile" - just emulate the result of compiling.
          ;; Cloning a precompiled template object consumes only 272 bytes
@@ -804,19 +920,19 @@ functions when called with no arguments."
                                    ;; The code constants will be overwritten in the copy.
                                    ;; These are just placeholders essentially.
                                    (apply ,#'trace-call ,(make-trace-info) #() args))))))
-                 (index (+ sb-vm:code-constants-offset sb-vm:code-slots-per-simple-fun)))
+                 (index sb-vm:code-constants-offset))
              ;; First three args to APPLY must be at the expected offets
              (aver (typep (code-header-ref c (+ index 0)) 'function))
              (aver (typep (code-header-ref c (+ index 1)) 'trace-info))
              (aver (typep (code-header-ref c (+ index 2)) 'simple-vector))
              c)
            t)))
-        (index (+ sb-vm:code-constants-offset sb-vm:code-slots-per-simple-fun)))
+        (index sb-vm:code-constants-offset))
     (setf (code-header-ref code (+ index 0)) (symbol-function wrapper)
           (code-header-ref code (+ index 1)) info
           (code-header-ref code (+ index 2)) actual-fun)
     (%code-entry-point code 0))
-  #-(or x86 x86-64)
+  #-(or ppc64 x86 x86-64)
   (values (compile nil `(lambda (&rest args)
                           (apply #',wrapper ,info ,actual-fun args)))))
 
@@ -849,7 +965,7 @@ functions when called with no arguments."
          (tracing-wrapper
            (compile-funobj-encapsulation 'trace-call info proxy-fun)))
     (with-pinned-objects (tracing-wrapper)
-      (let (#+(or x86 x86-64 arm64)
+      (let (#+(or arm64 ppc64 x86 x86-64)
             (tracing-wrapper-entry
               (+ (get-lisp-obj-address tracing-wrapper)
                  (- sb-vm:fun-pointer-lowtag)
@@ -868,20 +984,20 @@ functions when called with no arguments."
                          (ash delta (- sb-vm:word-shift))))))
                ;; the entry point in CODE points to the tracing wrapper
                (setf (code-header-ref code (1+ fun-header-word-index))
-                     #+(or x86 x86-64 arm64) (make-lisp-obj tracing-wrapper-entry)
-                     #-(or x86 x86-64 arm64) tracing-wrapper))))
+                     #+(or arm64 ppc64 x86 x86-64) (make-lisp-obj tracing-wrapper-entry)
+                     #-(or arm64 ppc64 x86 x86-64) tracing-wrapper))))
           (closure
            (with-pinned-objects (traced-fun)
              ;; redirect the original closure to the tracing wrapper
-             #+(or x86 x86-64 arm64)
+             #+(or arm64 ppc64 x86 x86-64)
              (setf (sap-ref-word (int-sap (get-lisp-obj-address traced-fun))
                                  (- sb-vm:n-word-bytes sb-vm:fun-pointer-lowtag))
                    tracing-wrapper-entry)
-             #-(or x86 x86-64 arm64)
+             #-(or arm64 ppc64 x86 x86-64)
              (setf (sap-ref-lispobj (int-sap (get-lisp-obj-address traced-fun))
                                     (- sb-vm:n-word-bytes sb-vm:fun-pointer-lowtag))
                    tracing-wrapper))))))
     ;; Possibly update #'NAME to point to the tracing wrapper
     (when (and namep (eq (fboundp name) traced-fun))
-      (setf (fdefn-fun (find-fdefn name)) tracing-wrapper))
+      (fset name tracing-wrapper))
     tracing-wrapper))

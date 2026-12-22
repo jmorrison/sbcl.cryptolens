@@ -15,17 +15,19 @@
 (eval-when (:compile-toplevel :load-toplevel :execute)
   ;; Imports from this package into SB-VM
   (import '(negate-condition
-            plausible-signed-imm32-operand-p
+            imm32-p
             ea-p ea-base ea-index size-nbyte alias-p
             ea ea-disp rip-relative-ea) "SB-VM")
   (import 'sb-assem::&prefix)
   ;; Imports from SB-VM into this package
   #+sb-simd-pack-256
   (import '(sb-vm::int-avx2-reg sb-vm::double-avx2-reg sb-vm::single-avx2-reg))
+  #+sb-simd-pack-512
+  (import '(sb-vm::int-avx512-reg sb-vm::double-avx512-reg sb-vm::single-avx512-reg))
   (import '(sb-vm::tn-byte-offset sb-vm::tn-reg sb-vm::reg-name
             sb-vm::frame-byte-offset sb-vm::rip-tn sb-vm::rbp-tn
             sb-vm::gpr-tn-p sb-vm::stack-tn-p sb-c::tn-reads sb-c::tn-writes
-            sb-vm::ymm-reg
+            sb-vm::linkage-addr->name
             sb-vm::registers sb-vm::float-registers sb-vm::stack))) ; SB names
 
 (defconstant +lock-prefix-present+ #x80)
@@ -40,7 +42,15 @@
   `(svref #(:byte :word :dword :qword) (logand ,byte #b11)))
 (defun pick-operand-size (prefix operand1 &optional operand2)
   (acond ((logtest prefix #b100) (opsize-prefix-keyword prefix))
-         (operand2 (matching-operand-size operand1 operand2))
+         (operand2
+          (let ((dst-size (operand-size operand1))
+                (src-size (operand-size operand2)))
+            (cond ((not (or dst-size src-size))
+                   (error "can't tell the size of either ~S or ~S" operand1 operand2))
+                  ((and dst-size src-size)
+                   (aver (eq dst-size src-size))
+                   dst-size)
+                  (t (or dst-size src-size)))))
          (t (operand-size operand1))))
 (defun encode-size-prefix (prefix)
   (case prefix
@@ -53,15 +63,11 @@
 (defun sb-assem::extract-prefix-keywords (args &aux (lockp 0) (size 0))
   (loop (acond ((eq (car args) :lock) (setq lockp +lock-prefix-present+))
                ((encode-size-prefix (car args)) (setq size it))
-               (t (return (cons (logior lockp size) args))))
+               (t (return (values (logior lockp size) args))))
         (pop args)))
-(defun sb-assem::decode-prefix (args) ; for trace file only
-  (let ((b (car args)))
-    (if (zerop b)
-        (cdr args)
-        (cons (append (if (logtest +lock-prefix-present+ b) '(:lock))
-                      (if (opsize-prefix-present b) (list (opsize-prefix-keyword b))))
-              (cdr args)))))
+(defun sb-assem::decode-prefix (prefix) ; for trace file only
+  (append (if (logtest +lock-prefix-present+ prefix) '(:lock))
+          (if (opsize-prefix-present prefix) (list (opsize-prefix-keyword prefix)))))
 
 ;;; a REG object discards all information about a TN except its storage base
 ;;; (a/k/a register class), size class (for GPRs), and encoding.
@@ -117,7 +123,8 @@
     (:dword 4)
     (:qword 8)
     (:oword 16)
-    (:hword 32)))
+    (:hword 32)
+    (:zword 64)))
 
 ;;; If chopping IMM to 32 bits and sign-extending is equal to the original value,
 ;;; return the signed result, which the CPU will always extend to 64 bits.
@@ -126,7 +133,7 @@
 ;;; if you pass in #xfffffffffffffffc but are operating on a :dword - it returns
 ;;; a small negative, which encodes to a dword.  Apparently the system assembler
 ;;; considers this a "feature", and merely truncates, though it does warn.
-(defun plausible-signed-imm32-operand-p (imm)
+(defun imm32-p (imm)
   (typecase imm
     ((signed-byte 32) imm)
     ;; Alternatively, the lower bound #xFFFFFFFF80000000 could
@@ -137,13 +144,13 @@
 ;;; Like above but for 8 bit signed immediate operands. In this case we need
 ;;; to know the operand size, because, for example #xffcf is a signed imm8
 ;;; if the operand size is :word, but it is not if the operand size is larger.
-(defun plausible-signed-imm8-operand-p (imm operand-size)
+(defun imm8-p (imm operand-size)
   (cond ((typep imm '(signed-byte 8))
          imm)
         ((eq operand-size :qword)
          ;; Try the imm32 test, and if the result is (signed-byte 8),
          ;; then return it, otherwise return NIL.
-         (let ((imm (plausible-signed-imm32-operand-p imm)))
+         (let ((imm (imm32-p imm)))
            (when (typep imm '(signed-byte 8))
              imm)))
         (t
@@ -188,17 +195,7 @@
                (if (sb-disassem::dstate-absolutize-jumps dstate)
                    (+ (dstate-next-addr dstate) value)
                    value))
-  :printer (lambda (value stream dstate)
-             (cond (stream
-                    ;; This use of MAYBE-NOTE-STATIC-LISPOBJ gets us the
-                    ;; code blob called using canonical 'CALL rel32' form.
-                    (or #+immobile-space
-                        (and (integerp value)
-                             (maybe-note-static-lispobj value dstate))
-                        (maybe-note-assembler-routine value nil dstate))
-                    (print-label value stream dstate))
-                   (t
-                    (operand value dstate)))))
+  :printer #'print-rel32-disp)
 
 (define-arg-type accum
   :printer (lambda (value stream dstate)
@@ -327,7 +324,7 @@
     (:no . 1)
     (:b . 2) (:nae . 2) (:c . 2)
     (:ae . 3) (:nb . 3) (:nc . 3)
-    (:eq . 4) (:e . 4) (:z . 4)
+    (:e . 4) (:z . 4)
     (:ne . 5) (:nz . 5)
     (:be . 6) (:na . 6)
     (:a . 7) (:nbe . 7)
@@ -824,15 +821,12 @@
 
 ;;;; primitive emitters
 
-(define-bitfield-emitter emit-word 16
-  (byte 16 0))
+(define-bitfield-emitter emit-word 16 (byte 16 0))
 
 (declaim (maybe-inline emit-dword))
-(define-bitfield-emitter emit-dword 32
-  (byte 32 0))
+(define-bitfield-emitter emit-dword 32 (byte 32 0))
 
-(define-bitfield-emitter emit-qword 64
-  (byte 64 0))
+(define-bitfield-emitter emit-qword 64 (byte 64 0))
 
 ;;; Most uses of dwords are as displacements or as immediate values in
 ;;; 64-bit operations. In these cases they are sign-extended to 64 bits.
@@ -845,11 +839,13 @@
   #-sb-xc-host (declare (inline emit-dword))
   (emit-dword segment value))
 
-(define-bitfield-emitter emit-mod-reg-r/m-byte 8
-  (byte 2 6) (byte 3 3) (byte 3 0))
-
-(define-bitfield-emitter emit-sib-byte 8
-  (byte 2 6) (byte 3 3) (byte 3 0))
+;; See https://gist.github.com/seanjensengrey/f971c20d05d4d0efc0781f2f3c0353da
+;; for some enlightening discussion of field packing on x86 intructions.
+(defun emit-mod-reg-r/m-byte (segment high middle low)
+  (declare (type (unsigned-byte 2) high)
+           (type (unsigned-byte 3) middle low))
+  (emit-byte segment (logior (ash (logior (ash high 3) middle) 3) low)))
+(defmacro emit-sib-byte (&rest args) `(emit-mod-reg-r/m-byte ,@args))
 
 
 ;;;; fixup emitters
@@ -884,12 +880,13 @@
 (declaim (freeze-type label+addend))
 
 ;;;; the effective-address (ea) structure
-(defstruct (ea (:constructor %ea (segment disp base index scale))
+(defstruct (ea (:constructor %ea (segment disp-bits disp base index scale))
                (:copier nil))
-  (segment nil :type (member :cs :gs) :read-only t)
+  (segment nil :type (member :cs :fs :gs) :read-only t)
   (base nil :type (or tn null) :read-only t)
   (index nil :type (or tn null) :read-only t)
   (scale 1 :type (member 1 2 4 8) :read-only t)
+  (disp-bits nil :type (member 8 32 nil) :read-only t)
   (disp 0 :type (or (unsigned-byte 32) (signed-byte 32) fixup
                     label label+addend)
           :read-only t))
@@ -941,11 +938,17 @@
 ;;;
 (defun ea (&rest args) ; seg displacement base index scale
   (declare (dynamic-extent args))
-  (let ((seg :cs) disp)
-    (let ((first (car args)))
-      (case first
-        (:gs (setq seg first) (pop args))
-        (:cs (pop args))))
+  (let ((seg :cs) disp-bits disp)
+    (loop
+      (let ((is-prefix
+             (case (car args)
+               ((:fs :gs) (setq seg (car args)))
+               (:cs t)
+               ;; Syntax motivated by ".disp{8,32}" in GNU asm
+               (:disp8 (setq disp-bits 8))
+               (:disp32 (setq disp-bits 32))
+               (t nil))))
+        (if is-prefix (pop args) (return))))
     (let ((first (car args)))
       ;; Rather than checking explicitly for all the things that are legal to be
       ;; a displacement (i.e. LABEL, FIXUP, INTEGER), look for (NOT (OR TN NULL).)
@@ -957,14 +960,18 @@
     ;; The minimal EA is either an absolute address or an unindexed base register.
     ;; So gotta have at least one of disp or base. Enforce by doing either of two
     ;; destructuring-binds depending on whether DISP was present.
-    (if disp
-        (destructuring-bind (&optional base index (scale 1)) args
-          (%ea seg disp base index scale))
-        (destructuring-bind (base &optional index (scale 1)) args
-          (%ea seg 0 base index scale)))))
+    (multiple-value-bind (disp base index scale)
+        (if disp
+            (destructuring-bind (&optional base index (scale 1)) args
+              (values disp base index scale))
+            (destructuring-bind (base &optional index (scale 1)) args
+              (values 0 base index scale)))
+      (%ea seg disp-bits disp base index scale))))
 
 (defun rip-relative-ea (label &optional addend)
-  (%ea :cs (if addend (make-label+addend label addend) label) rip-tn nil 1))
+  ;; disp-bits is 32 but using NIL for "automatic" will infer it just like
+  ;; it always did before adding the ability to choose.
+  (%ea :cs nil (if addend (make-label+addend label addend) label) rip-tn nil 1))
 
 (defun emit-byte-displacement-backpatch (segment target)
   (emit-back-patch segment 1
@@ -999,12 +1006,18 @@
                1)))
 
 (defun make-fpr-id (index size)
-  (declare (type (mod 16) index))
+  (declare (type (mod 32) index))
   (ecase size
     (:xmm (logior (ash index 3) 1)) ; low bit = FPR, not GPR
-    (:ymm (logior (ash index 3) 3))))
+    (:ymm (logior (ash index 3) 3))
+    (:zmm (logior (ash index 3) 5))
+    (:kreg (logior (ash index 3) 7))))
 (defun is-ymm-id-p (reg-id)
   (= (ldb (byte 3 0) reg-id) 3))
+(defun is-zmm-id-p (reg-id)
+  (= (ldb (byte 3 0) reg-id) 5))
+(defun is-kreg-id-p (reg-id)
+  (= (ldb (byte 3 0) reg-id) 7))
 
 (declaim (inline is-gpr-id-p gpr-id-size-class reg-id-num))
 (defun is-gpr-id-p (reg-id)
@@ -1015,7 +1028,7 @@
   (ldb (byte 5 3) reg-id))
 
 ;;; Note that SB-VM has its own variation on these predicates
-;;; operating on TNs: GPR-TN-P, XMM-TN-P
+;;; operating on TNs: GPR-TN-P, FLOAT-TN-P
 
 ;;; Return true if THING is a general-purpose register.
 (defun gpr-p (thing)
@@ -1024,6 +1037,17 @@
 ;;; Return true if THING is an XMM register.
 (defun xmm-register-p (thing)
   (and (register-p thing) (not (is-gpr-id-p (reg-id thing)))))
+;;; Return true if THING is an YMM register.
+(defun ymm-register-p (thing)
+  (and (register-p thing) (is-ymm-id-p (reg-id thing))))
+
+;;; Return true if THING is an ZMM register.
+(defun zmm-register-p (thing)
+  (and (register-p thing) (is-zmm-id-p (reg-id thing))))
+
+;;; Return true if THING is a K register (mask reg k0 - k7).
+(defun k-register-p (thing)
+  (and (register-p thing) (is-kreg-id-p (reg-id thing))))
 
 ;;; Return true if THING is AL, AX, EAX, or RAX
 (defun accumulator-p (thing)
@@ -1043,11 +1067,17 @@
                                   sb-vm::+byte-register-names+)
                           t)
                          (gpr-id-size-class id)))
+                 ((is-kreg-id-p id)
+                  #.(coerce (loop for i below 8 collect (format nil "K~D" i))
+                            'vector))
+                 ((is-zmm-id-p id)
+                  #.(coerce (loop for i below 32 collect (format nil "ZMM~D" i))
+                            'vector))
                  ((is-ymm-id-p id)
-                  #.(coerce (loop for i below 16 collect (format nil "YMM~D" i))
+                  #.(coerce (loop for i below 32 collect (format nil "YMM~D" i))
                             'vector))
                  (t
-                  #.(coerce (loop for i below 16 collect (format nil "XMM~D" i))
+                  #.(coerce (loop for i below 32 collect (format nil "XMM~D" i))
                             'vector)))
            (reg-id-num id))))
 
@@ -1093,15 +1123,29 @@
   (ecase regset
     (:xmm
      (svref (load-time-value
-             (coerce (loop for i from 0 below 16
+             (coerce (loop for i from 0 below 32
                         collect (!make-reg (make-fpr-id i :xmm)))
                      'vector)
              t)
             number))
     (:ymm
      (svref (load-time-value
-             (coerce (loop for i from 0 below 16
+             (coerce (loop for i from 0 below 32
                         collect (!make-reg (make-fpr-id i :ymm)))
+                     'vector)
+             t)
+            number))
+    (:zmm
+     (svref (load-time-value
+             (coerce (loop for i from 0 below 32
+                        collect (!make-reg (make-fpr-id i :zmm)))
+                     'vector)
+             t)
+            number))
+    (:kreg
+     (svref (load-time-value
+             (coerce (loop for i from 0 below 8
+                        collect (!make-reg (make-fpr-id i :kreg)))
                      'vector)
              t)
             number))))
@@ -1130,18 +1174,24 @@
                   ((eq (sb-name (sc-sb (tn-sc operand))) 'registers)
                    (tn-reg operand))
                   ((memq (sc-name (tn-sc operand))
-                         '(ymm-reg
-                           int-avx2-reg
+                         '(int-avx512-reg
+                           double-avx512-reg
+                           single-avx512-reg))
+                   (get-fpr :zmm (tn-offset operand)))
+                  ((memq (sc-name (tn-sc operand))
+                         '(int-avx2-reg
                            double-avx2-reg
                            single-avx2-reg))
                    (get-fpr :ymm (tn-offset operand)))
                   ((eq (sb-name (sc-sb (tn-sc operand))) 'float-registers)
                    (get-fpr :xmm (tn-offset operand)))
+                  ((eq (sb-name (sc-sb (tn-sc operand))) 'sb-vm::mask-registers)
+                   (get-fpr :kreg (tn-offset operand)))
                   (t ; a stack SC or constant
                    operand)))
           operands))
 
-(defun emit-ea (segment thing reg &key (remaining-bytes 0) xmm-index)
+(defun emit-ea (segment thing reg &key (remaining-bytes 0) xmm-index (disp-n 1))
   (when (register-p reg)
     (setq reg (reg-encoding reg segment)))
   (etypecase thing
@@ -1151,7 +1201,12 @@
      (ecase (sb-name (sc-sb (tn-sc thing)))
        (stack
         (emit-ea segment (ea (frame-byte-offset (tn-offset thing)) rbp-tn) reg))
-       (constant
+       ((constant sb-vm::immediate-constant)
+        (when (eq (sb-name (sc-sb (tn-sc thing))) 'sb-vm::immediate-constant)
+          ;; Assert that THING is definitely present in boxed constants. If not
+          ;; you'll get "NIL is not of type INTEGER" (because TN-OFFSET is NIL)
+          (let ((val (tn-value thing)))
+            (aver (and (symbolp val) (not (static-symbol-p val))))))
         ;; To access the constant at index 5 out of 6 constants, that's simply
         ;; word index -1 from the origin label, and so on.
         (emit-ea segment
@@ -1172,7 +1227,7 @@
                      (values (label+addend-label disp) (label+addend-addend disp))
                      (values disp 0))
                (when (eq addend :code)
-                 (setq addend (- sb-vm:other-pointer-lowtag (component-header-length))))
+                 (setq addend (- other-pointer-lowtag (component-header-length))))
                ;; To point at ADDEND bytes beyond the label, pretend that the PC
                ;; at which the EA occurs is _smaller_ by that amount.
                (emit-dword-displacement-backpatch
@@ -1183,9 +1238,25 @@
             (scale (ea-scale thing))
             (disp (ea-disp thing))
             (base-encoding (when base (reg-encoding (tn-reg base) segment)))
-            (mod (cond ((or (null base) (and (eql disp 0) (/= base-encoding #b101)))
+            ;; EVEX compressed displacement: the CPU multiplies disp8 by N
+            ;; (the tuple size), so we must encode disp/N. A displacement
+            ;; qualifies for disp8 if it's a multiple of N and the quotient
+            ;; fits in a signed byte. When disp-n=0, disp8 is disabled
+            ;; entirely (safe fallback for EVEX when tuple type is unknown).
+            (compressed-disp (and (fixnump disp)
+                                  (> disp-n 1)
+                                  (zerop (mod disp disp-n))
+                                  (let ((q (/ disp disp-n)))
+                                    (and (<= -128 q 127) q))))
+            (mod (cond ((ea-disp-bits thing) ; explicit .disp8 or .disp32
+                        (case (ea-disp-bits thing) (8 #b01) (t #b10)))
+                       ((or (null base) (and (eql disp 0) (/= base-encoding #b101)))
                         #b00)
-                       ((and (fixnump disp) (<= -128 disp 127))
+                       (compressed-disp
+                        #b01)
+                       ;; For EVEX (disp-n > 0), skip normal disp8: the CPU
+                       ;; would multiply the byte by N, giving wrong offset.
+                       ((and (= disp-n 1) (fixnump disp) (<= -128 disp 127))
                         #b01)
                        (t
                         #b10)))
@@ -1209,11 +1280,15 @@
                (base (if (null base) #b101 base-encoding)))
            (emit-sib-byte segment ss index base)))
        (cond ((= mod #b01)
-              (emit-byte segment disp))
+              (emit-byte segment (or compressed-disp disp)))
              ((or (= mod #b10) (null base))
-              (if (fixup-p disp)
-                  (emit-absolute-fixup segment disp)
-                  (emit-signed-dword segment disp))))))))
+              (cond ((not (fixup-p disp))
+                     (emit-signed-dword segment disp))
+                    ((eq (fixup-flavor disp) :assembly-routine)
+                     (note-fixup segment :*abs32 disp)
+                     (emit-signed-dword segment 0))
+                    (t
+                     (emit-absolute-fixup segment disp)))))))))
 
 ;;;; utilities
 
@@ -1273,6 +1348,8 @@
            (type (member :byte :word :dword :qword :do-not-set) operand-size))
   ;; Legacy prefixes are order-insensitive, but let's approximately match the
   ;; output of the system assembler for consistency's sake.
+  (when (and (ea-p thing) (eq (ea-segment thing) :fs))
+    (emit-byte segment #x64))
   (when (and (ea-p thing) (eq (ea-segment thing) :gs))
     (emit-byte segment #x65))
   (when (eq operand-size :word)
@@ -1313,22 +1390,6 @@
     (t
      nil)))
 
-;;; FIXME: I'm fairly certain that this can be removed, as there should be
-;;; no way for operand sizes to differ.
-(defun matching-operand-size (dst src)
-  (let ((dst-size (operand-size dst))
-        (src-size (operand-size src)))
-    (if dst-size
-        (if src-size
-            (if (eq dst-size src-size)
-                dst-size
-                (error "size mismatch: ~S is a ~S and ~S is a ~S."
-                       dst dst-size src src-size))
-            dst-size)
-        (if src-size
-            src-size
-            (error "can't tell the size of either ~S or ~S" dst src)))))
-
 ;;; Except in a very few cases (MOV instructions A1, A3 and B8 - BF)
 ;;; we expect dword immediate operands even for 64 bit operations.
 ;;; Those opcodes call EMIT-QWORD directly. All other uses of :qword
@@ -1349,6 +1410,9 @@
 (define-instruction x66 (segment)
   (:printer x66 () nil :print-name nil))
 
+(define-instruction cs (segment)
+  (:printer byte ((op #x2e :prefilter (lambda (dstate value) (declare (ignore value dstate)))))
+            nil :print-name nil))
 (define-instruction fs (segment)
   (:printer byte ((op #x64 :prefilter (lambda (dstate value)
                                         (declare (ignore value))
@@ -1426,7 +1490,7 @@
                            ;; Instruction size: 5 if no REX prefix, or 6 with.
                            (emit-byte+reg segment #xB8 dst)
                            (emit-dword segment src))
-                          ((plausible-signed-imm32-operand-p src)
+                          ((imm32-p src)
                            ;; It's either a signed-byte-32, or a large unsigned
                            ;; value whose 33 high bits are all 1.
                            ;; Encode as C7 which sign-extends a 32-bit imm to 64 bits.
@@ -1456,7 +1520,7 @@
                   ;; If IMMEDIATE32-P returns NIL, use the original value,
                   ;; which will signal an error in EMIT-IMMEDIATE
                   (imm-val (or (and (eq size :qword)
-                                    (plausible-signed-imm32-operand-p src))
+                                    (imm32-p src))
                                src)))
               (emit-prefixes segment dst nil size)
               (emit-byte segment (opcode+size-bit #xC6 size))
@@ -1477,6 +1541,41 @@
             (emit-absolute-fixup segment src))
         (t
             (error "bogus arguments to MOV: ~S ~S" dst src))))
+
+(define-instruction-format (movbe 32
+                            :default-printer
+                            `(:name :tab reg ", " reg/mem))
+  (prefix  :field (byte 16 0)    :value #x380F)
+  (op      :field (byte 8 16))
+  (reg/mem :fields (list (byte 2 30) (byte 3 24))
+                                :type 'reg/mem)
+  (reg     :field (byte 3 27)   :type 'reg))
+
+(define-instruction movbe (segment &prefix prefix dst src)
+  (:printer movbe ((op #xF0))
+            '(:name :tab reg ", " reg/mem))
+  (:printer movbe ((op #xF1))
+            '(:name :tab reg/mem ", " reg))
+  (:emitter
+   (let* ((size (pick-operand-size prefix dst src))
+          (src (sized-thing src size))
+          (dst (sized-thing dst size)))
+     (when (eq size :byte)
+       (error "MOVBE does not support 8-bit operands: ~S ~S" dst src))
+     (cond ((and (gpr-p dst) (not (gpr-p src)))
+            (emit-prefixes segment src dst size)
+            (emit-byte segment #x0F)
+            (emit-byte segment #x38)
+            (emit-byte segment #xF0)
+            (emit-ea segment src dst))
+           ((and (gpr-p src) (not (gpr-p dst)))
+            (emit-prefixes segment dst src size)
+            (emit-byte segment #x0F)
+            (emit-byte segment #x38)
+            (emit-byte segment #xF1)
+            (emit-ea segment dst src))
+           (t
+            (error "Invalid arguments to MOVBE: ~S ~S (requires one GPR and one memory operand)" dst src))))))
 
 ;;; MOVABS is not a mnemonic according to the CPU vendors, but every (dis)assembler
 ;;; in popular use chooses this mnemonic instead of MOV with an 8-byte operand.
@@ -1542,7 +1641,16 @@
               (emit* segment sizes dst src nil))))
 
 (flet ((emit* (segment thing gpr-opcode mem-opcode subcode)
-         (let ((size (or (operand-size thing) :qword)))
+         (let ((size
+                ;; Immediate SYMBOL in immobile-space will fail in OPERAND-SIZE
+                ;; because SC-OPERAND-SIZE = NIL. Push (make-fixup x :immobile-symbol))
+                ;; would work, but requires recording it in code-fixups.
+                (cond ((and (tn-p thing)
+                            (sc-is thing sb-vm::immediate)
+                            (symbolp (tn-value thing)))
+                       :qword)
+                      ((operand-size thing))
+                      (t :qword))))
            (aver (or (eq size :qword) (eq size :word)))
            (emit-prefixes segment thing nil (if (eq size :word) :word :do-not-set))
            (cond ((gpr-p thing)
@@ -1567,7 +1675,7 @@
             ;; REX.W is not needed for :qword immediates because the default
             ;; operand size is 64 bits and the immediate value (8 or 32 bits)
             ;; is always sign-extended.
-            (binding* ((imm (or (plausible-signed-imm32-operand-p src) src))
+            (binding* ((imm (or (imm32-p src) src))
                        ((opcode operand-size)
                         (if (typep imm '(signed-byte 8))
                             (values #x6A :byte)
@@ -1717,7 +1825,7 @@
            (setq src (sized-thing src size)
                  dst (sized-thing dst size))
            (acond
-            ((and (neq size :byte) (plausible-signed-imm8-operand-p src size))
+            ((and (neq size :byte) (imm8-p src size))
              (emit-prefixes segment dst nil size :lock (lockp prefix))
              (emit-byte segment #x83)
              (emit-ea segment dst opcode :remaining-bytes 1)
@@ -1738,7 +1846,7 @@
              (if (fixup-p src)
                  (emit-absolute-fixup segment src)
                  (let ((imm (or (and (eq size :qword)
-                                     (plausible-signed-imm32-operand-p src))
+                                     (imm32-p src))
                                 src)))
                    (emit-imm-operand segment imm size))))
             (t
@@ -1833,24 +1941,20 @@
               (if imm
                   (emit-imm-operand segment imm imm-size))))))))
 
-(flet ((emit* (segment subcode prefix src junk)
-         (when junk
-           (warn "Do not supply 2 operands to 1-operand MUL,DIV")
-           (aver (accumulator-p src))
-           (setq src junk))
+(flet ((emit* (segment subcode prefix src)
          (let ((size (pick-operand-size prefix src)))
            (emit-prefixes segment src nil size)
            (emit-byte segment (opcode+size-bit #xF6 size))
            (emit-ea segment src subcode))))
-  (define-instruction mul (segment &prefix prefix src &optional junk)
-    (:printer accum-reg/mem ((op '(#b1111011 #b100))))
-    (:emitter (emit* segment #b100 prefix src junk)))
-  (define-instruction div (segment &prefix prefix src &optional junk)
-    (:printer accum-reg/mem ((op '(#b1111011 #b110))))
-    (:emitter (emit* segment #b110 prefix src junk)))
-  (define-instruction idiv (segment &prefix prefix src &optional junk)
-    (:printer accum-reg/mem ((op '(#b1111011 #b111))))
-    (:emitter (emit* segment #b111 prefix src junk))))
+  (define-instruction mul (segment &prefix prefix src)
+    (:printer reg/mem ((op '(#b1111011 #b100))))
+    (:emitter (emit* segment #b100 prefix src)))
+  (define-instruction div (segment &prefix prefix src)
+    (:printer reg/mem ((op '(#b1111011 #b110))))
+    (:emitter (emit* segment #b110 prefix src)))
+  (define-instruction idiv (segment &prefix prefix src)
+    (:printer reg/mem ((op '(#b1111011 #b111))))
+    (:emitter (emit* segment #b111 prefix src))))
 
 (define-instruction bswap (segment &prefix prefix dst)
   (:printer ext-reg-no-width ((op #b11001)))
@@ -1984,7 +2088,7 @@
             ;; TEST has no form that sign-extends an 8-bit immediate,
             ;; so all we need to be concerned with is whether a positive
             ;; qword is bitwise equivalent to a signed dword.
-            (awhen (and (eq size :qword) (plausible-signed-imm32-operand-p that))
+            (awhen (and (eq size :qword) (imm32-p that))
               (setq that it))
             (cond ((accumulator-p this)
                    (emit-byte segment (opcode+size-bit #xA8 size)))
@@ -2175,15 +2279,12 @@
           (emit-byte segment #b11111111)
           (emit-ea segment where #b100))))))
 
-(define-instruction ret (segment &optional stack-delta)
+(define-instruction ret (segment &optional (stack-delta 0))
   (:printer byte ((op #xC3)))
   (:printer byte ((op #xC2) (imm nil :type 'imm-word-16)) '(:name :tab imm))
   (:emitter
-   (cond ((and stack-delta (not (zerop stack-delta)))
-          (emit-byte segment #xC2)
-          (emit-word segment stack-delta))
-         (t
-          (emit-byte segment #xC3)))))
+   (emit-byte segment (if (eql stack-delta 0) #xC3 #xC2))
+   (unless (eql stack-delta 0) (emit-word segment stack-delta))))
 
 (define-instruction jrcxz (segment target)
   (:printer short-jump ((op #b0011)))
@@ -2259,17 +2360,16 @@
 ;;; However, if trying to debug code which also gets an "actual" SIGILL, this still poses
 ;;; a problem for gdb. To workaround that we can emit a call to a asm routine which
 ;;; has essentially the same effect as the signal.
-;;; Orthogonal to the preceding choices, INT1 can be used for pseudo-atomic-interrupted
-;;; but that doesn't work on all systems.
 (define-instruction break (segment &optional (code nil codep))
   (:printer byte-imm ((op #xCC)) :default :print-name 'int3 :control #'break-control)
+  #+ud2-breakpoints ; do NOT decode UD2 as BREAK unless using ud2-breakpoints
   (:printer word-imm ((op #x0B0F)) :default :print-name 'ud2 :control #'break-control)
   ;; INTO always signals SIGILL in 64-bit code. Using it avoids conflicting with gdb's
   ;; use of sigtrap and shortens the error break by 1 byte relative to UD2.
   (:printer byte-imm ((op #xCE)) :default :print-name 'into :control #'break-control)
   (:emitter
    #+sw-int-avoidance ; emit CALL [EA] to skip over the trap instruction
-   (let ((where (ea (make-fixup 'sb-vm::synchronous-trap :assembly-routine*))))
+   (let ((where (ea (make-fixup 'sb-vm::synchronous-trap :assembly-routine))))
      (emit-prefixes segment where nil :do-not-set)
      (emit-byte segment #xFF)
      (emit-ea segment where #b010))
@@ -2300,6 +2400,11 @@
    (emit-prefixes segment rm reg :dword)
    (emit-bytes segment #x0F #xB9)
    (emit-ea segment rm reg)))
+
+#-ud2-breakpoints ; UD2 is a perfectly ordinary UD2 instruction in this case
+(define-instruction ud2 (segment)
+  (:printer two-bytes ((op '(#x0F #x0B))))
+  (:emitter (emit-word segment #x0B0F)))
 
 (define-instruction iret (segment)
   (:printer byte ((op #xCF)))
@@ -2428,26 +2533,42 @@
 
 (macrolet
     ((define-imm-sse-instruction (name opcode /i)
-         `(define-instruction ,name (segment dst/src imm)
-            ,@(sse-inst-printer 'xmm-imm #x66 opcode :more-fields `((/i ,/i)))
-            (:emitter
-             (emit-sse-inst-with-imm segment dst/src imm
-                                     #x66 ,opcode ,/i
-                                     :operand-size :do-not-set)))))
-  ;; FIXME: why did someone decide to invent new mnemonics for the immediate forms?
-  ;; Can we put them back to normal?
+       `(define-instruction ,name (segment dst/src imm)
+          ,@(sse-inst-printer 'xmm-imm #x66 opcode :more-fields `((/i ,/i)))
+          (:emitter
+           (emit-sse-inst-with-imm segment dst/src imm
+                                   #x66 ,opcode ,/i
+                                   :operand-size :do-not-set)))))
+
   (define-imm-sse-instruction pslldq #x73 7)
-  (define-imm-sse-instruction psllw-imm #x71 6)
-  (define-imm-sse-instruction pslld-imm #x72 6)
-  (define-imm-sse-instruction psllq-imm #x73 6)
+  (define-imm-sse-instruction psrldq #x73 3))
 
-  (define-imm-sse-instruction psraw-imm #x71 4)
-  (define-imm-sse-instruction psrad-imm #x72 4)
+(macrolet
+    ((define-imm-sse-instruction (name opcode vopcode /i)
+       `(progn
+          ;; Some code in the wild uses the old separate instructions
+          ;; for immediates.
+          (define-instruction-macro ,(symbolicate name "-IMM") (&rest args)
+            `(inst ,',name ,@args))
+          (define-instruction ,name (segment dst/src src/imm)
+            ,@(sse-inst-printer 'xmm-imm #x66 opcode :more-fields `((/i ,/i)))
+            ,@(sse-inst-printer 'xmm-xmm/mem #x66 vopcode)
+            (:emitter
+             (if (integerp src/imm)
+                 (emit-sse-inst-with-imm segment dst/src src/imm
+                                         #x66 ,opcode ,/i
+                                         :operand-size :do-not-set)
+                 (emit-regular-sse-inst segment dst/src src/imm #x66 ,vopcode)))))))
+  (define-imm-sse-instruction psllw #x71 #xf1 6)
+  (define-imm-sse-instruction pslld #x72 #xf2 6)
+  (define-imm-sse-instruction psllq #x73 #xf3 6)
 
-  (define-imm-sse-instruction psrldq #x73 3)
-  (define-imm-sse-instruction psrlw-imm #x71 2)
-  (define-imm-sse-instruction psrld-imm #x72 2)
-  (define-imm-sse-instruction psrlq-imm #x73 2))
+  (define-imm-sse-instruction psraw #x71 #xe1 4)
+  (define-imm-sse-instruction psrad #x72 #xe2 4)
+
+  (define-imm-sse-instruction psrlw #x71 #xd1 2)
+  (define-imm-sse-instruction psrld #x72 #xd2 2)
+  (define-imm-sse-instruction psrlq #x73 #xd3 2))
 
 ;;; Emit an SSE instruction that has an XMM register as the destination
 ;;; operand and for which the size of the operands is implicitly given
@@ -2570,14 +2691,7 @@
   (define-regular-sse-inst pmullw   #x66 #xd5)
   (define-regular-sse-inst pmuludq  #x66 #xf4)
   (define-regular-sse-inst psadbw   #x66 #xf6)
-  (define-regular-sse-inst psllw    #x66 #xf1)
-  (define-regular-sse-inst pslld    #x66 #xf2)
-  (define-regular-sse-inst psllq    #x66 #xf3)
-  (define-regular-sse-inst psraw    #x66 #xe1)
-  (define-regular-sse-inst psrad    #x66 #xe2)
-  (define-regular-sse-inst psrlw    #x66 #xd1)
-  (define-regular-sse-inst psrld    #x66 #xd2)
-  (define-regular-sse-inst psrlq    #x66 #xd3)
+
   (define-regular-sse-inst psubb    #x66 #xf8)
   (define-regular-sse-inst psubw    #x66 #xf9)
   (define-regular-sse-inst psubd    #x66 #xfa)
@@ -2730,6 +2844,13 @@
    (emit-regular-2byte-sse-inst segment dst src #x66 #x38 #x2a))
   . #.(2byte-sse-inst-printer '2byte-xmm-xmm/mem #x66 #x38 #x2a))
 
+(define-instruction lddqu (segment dst src)
+  (:printer ext-xmm-xmm/mem ((prefix #xF2) (op #xF0)))
+  (:emitter
+   (aver (xmm-register-p dst))
+   (aver (ea-p src))
+   (emit-regular-sse-inst segment dst src #xF2 #xF0)))
+
 ;;; Move a 32-bit value (MOVD) or 64-bit value (MOVQ)
 ;;; MOVD has encodings for xmm <-> r/m32.
 ;;; MOVQ has encodings for xmm <-> r/m64 and xmm <-> xmm/m64.
@@ -2807,14 +2928,13 @@
     (:emitter
      (cond ((or (gpr-p src) (gpr-p dst))
             (move-xmm<->gpr segment dst src :qword))
+           ((xmm-register-p dst)
+            (emit-sse-inst segment dst src #xf3 #x7e
+                           :operand-size :do-not-set))
            (t
-            (cond ((xmm-register-p dst)
-                   (emit-sse-inst segment dst src #xf3 #x7e
-                                  :operand-size :do-not-set))
-                  (t
-                   (aver (xmm-register-p src))
-                   (emit-sse-inst segment src dst #x66 #xd6
-                                  :operand-size :do-not-set))))))
+            (aver (xmm-register-p src))
+            (emit-sse-inst segment src dst #x66 #xd6
+                           :operand-size :do-not-set))))
     . #.(append (sse-inst-printer 'xmm-xmm/mem #xf3 #x7e)
                 (sse-inst-printer 'xmm-xmm/mem #x66 #xd6
                                   :printer '(:name :tab reg/mem ", " reg)))))
@@ -2865,21 +2985,40 @@
                                       :remaining-bytes 1)
                  (emit-byte segment imm))))
 
-           (define-insert-sse-instruction (name prefix op1 op2)
+           (define-insert-sse-instruction (name prefix op1 op2
+                                           &key explicit-qword)
              `(define-instruction ,name (segment dst src imm)
-                (:printer
-                 ,(if op2 'ext-2byte-xmm-reg/mem 'ext-xmm-reg/mem)
-                 ((prefix '(,prefix))
-                  ,@(if op2
-                        `((op1 '(,op1)) (op2 '(,op2)))
-                        `((op '(,op1))))
-                  (imm nil :type 'imm-byte))
-                 '(:name :tab reg ", " reg/mem ", " imm))
+                ,@(case name
+                    (pinsrq nil)
+                    (pinsrd
+                     `((:printer
+                        ext-2byte-xmm-reg/mem
+                        ((prefix '(,prefix))
+                         (rex nil :prefilter (lambda (dstate)
+                                               (if (dstate-getprop dstate +rex-w+) 1 0))
+                                  :printer #("PINSRD" "PINSRQ"))
+                         (op1 '(,op1))
+                         (op2 '(,op2))
+                         (imm nil :type 'imm-byte))
+                        '(rex :tab reg ", " reg/mem ", " imm))))
+
+                    (t
+                     `((:printer
+                        ,(if op2 'ext-2byte-xmm-reg/mem 'ext-xmm-reg/mem)
+                        ((prefix '(,prefix))
+                         ,@(if op2
+                               `((op1 '(,op1)) (op2 '(,op2)))
+                               `((op '(,op1))))
+                         (imm nil :type 'imm-byte))
+                        '(:name :tab reg ", " reg/mem ", " imm)))))
+
                 (:emitter
                  (aver (and (xmm-register-p dst) (not (xmm-register-p src))))
                  ,(if op2
                       `(emit-sse-inst-2byte segment dst src ,prefix ,op1 ,op2
-                                            :operand-size :do-not-set
+                                            :operand-size ,(if explicit-qword
+                                                               :qword
+                                                               :do-not-set)
                                             :remaining-bytes 1)
                       `(emit-sse-inst segment dst src ,prefix ,op1
                                       :operand-size :do-not-set
@@ -2887,10 +3026,10 @@
                  (emit-byte segment imm)))))
 
 
-  ;; pinsrq not encodable in 64-bit mode ;; FIXME: that's not true
   (define-insert-sse-instruction pinsrb #x66 #x3a #x20)
   (define-insert-sse-instruction pinsrw #x66 #xc4 nil)
   (define-insert-sse-instruction pinsrd #x66 #x3a #x22)
+  (define-insert-sse-instruction pinsrq #x66 #x3a #x22 :explicit-qword t)
 
   (define-extract-sse-instruction pextrb #x66 #x3a #x14)
   (define-extract-sse-instruction pextrd #x66 #x3a #x16)
@@ -3133,7 +3272,6 @@
 
 (flet ((emit* (segment ea subcode)
          (aver (not (register-p ea)))
-         (aver (eq (operand-size ea) :dword))
          (emit-prefixes segment ea nil :dword)
          (emit-bytes segment #x0f #xae)
          (emit-ea segment ea subcode)))
@@ -3163,6 +3301,13 @@
      (aver (neq size :byte))
      ;; FIXME: same bug as POPCNT - we can't disassemble if size is :WORD
      (emit-sse-inst segment dst src #xf3 #xBC :operand-size size))))
+
+(define-instruction lzcnt (segment &prefix prefix dst src)
+  (:printer ext-xmm-reg/mem ((prefix #xF3) (op #xBD) (reg nil :type 'reg)))
+  (:emitter
+   (let ((size (pick-operand-size prefix dst src)))
+     (aver (neq size :byte))
+     (emit-sse-inst segment dst src #xf3 #xBD :operand-size size))))
 
 (define-instruction crc32 (segment src-size dst src)
   ;; The low bit of the final opcode byte sets the source size.
@@ -3272,7 +3417,13 @@
       #+(and sb-simd-pack-256 (not sb-xc-host))
       (simd-pack-256
        (setq constant
-             (sb-vm::%simd-pack-256-inline-constant first)))))
+             (sb-vm::%simd-pack-256-inline-constant first)))
+      #+(and sb-simd-pack-512 (not sb-xc-host))
+      (simd-pack-512
+       (setq constant
+             (sb-vm::%simd-pack-512-inline-constant first)))
+      ((simple-array (unsigned-byte 8) (*))
+       (setf constant (list :byte-array first)))))
   (destructuring-bind (type value) constant
     (ecase type
       ((:byte :word :dword :qword)
@@ -3284,6 +3435,9 @@
       ((:hword :avx2)
        (aver (integerp value))
        (cons :hword value))
+      ((:zword :avx512)
+       (aver (integerp value))
+       (cons :zword value))
       ((:single-float)
        (aver (typep value 'single-float))
        (cons (if alignedp :oword :dword)
@@ -3304,8 +3458,8 @@
        (cons :oword
              (logior (ash (ldb (byte 64 0) (double-float-bits (imagpart value))) 64)
                      (ldb (byte 64 0) (double-float-bits (realpart value))))))
-      ((:jump-table)
-       (cons :jump-table value)))))
+      ((:jump-table :byte-array)
+       (cons type value)))))
 
 (defun inline-constant-value (constant)
   (declare (ignore constant)) ; weird!
@@ -3315,6 +3469,7 @@
 (defun align-of (constant)
   (case (car constant)
     (:jump-table n-word-bytes)
+    (:byte-array (* n-word-bytes 2))
     (t (size-nbyte (car constant)))))
 
 (defun sort-inline-constants (constants)
@@ -3332,65 +3487,134 @@
   ;; Such slop would not work for big-endian machines.
   (let ((size (align-of constant)))
     (emit section
-          `(.align ,(integer-length (1- size)))
+          `(.align ,(min sb-assem::max-alignment (integer-length (1- size))))
           label
-          (if (eq (car constant) :jump-table)
-              `(.lispword ,@(coerce (cdr constant) 'list))
-              ;; Could add pseudo-ops for .WORD, .INT, .OCTA just like gcc has.
-              ;; But it works fine to emit as a sequence of bytes
-              `(.byte ,@(let ((val (cdr constant)))
-                          (loop repeat size
-                                collect (prog1 (ldb (byte 8 0) val)
-                                          (setf val (ash val -8))))))))))
+          (cond ((eq (car constant) :jump-table)
+                 `(.lispwords ,(cdr constant)))
+                ((eq (car constant) :byte-array)
+                 `(.bytes ,(cdr constant)))
+                (t
+                 ;; Could add pseudo-ops for .WORD, .INT, .OCTA just like gcc has.
+                 ;; But it works fine to emit as a sequence of bytes
+                 `(.byte ,@(let ((val (cdr constant)))
+                             (loop repeat size
+                                   collect (prog1 (ldb (byte 8 0) val)
+                                             (setf val (ash val -8)))))))))))
+
+#+sb-xc-host (declaim (ftype function sb-fasl::asm-routine-vector-elt-addr))
+;;; Return an address which when added to NULL-TN and dereferenced will yield ADDR
+(defun sb-vm::asm-routine-indirect-address (addr)
+  (let* ((i (the (mod 512) ; arb
+                 (sb-fasl::asm-routine-index-from-addr addr)))
+         (addr
+          #-immobile-space
+          (sap-int (sap+ (code-instructions sb-fasl:*assembler-routines*) (ash i word-shift)))
+          ;; When asm routines are in relocatable text space, the vector of indirections
+          ;; is stored externally in static space.
+          #+immobile-space
+          (progn
+           ;; Accounting for the jump-table-count as the first unboxed word in
+           ;; code-instructions, subtract 1 from I to get the correct vector element.
+           #+sb-xc-host (sb-fasl::asm-routine-vector-elt-addr (1- i))
+           #-sb-xc-host (sap-int (sap+ (vector-sap sb-fasl::*asm-routine-vector*)
+                                       (ash (1- i) word-shift))))))
+    (- addr sb-vm:nil-value)))
 
 ;;; This gets called by LOAD to resolve newly positioned objects
 ;;; with things (like code instructions) that have to refer to them.
-;;; Return KIND if the fixup needs to be recorded in %CODE-FIXUPS.
 ;;; The code object we're fixing up is pinned whenever this is called.
-(defun fixup-code-object (code offset value kind flavor)
+(symbol-macrolet
+    (#-sb-xc-host (sb-vm::lisp-linkage-space-addr
+                   (sb-alien:extern-alien "linkage_space" sb-alien:unsigned)))
+(defun fixup-code-object (code offset value kind flavor
+                          &aux (sap (code-instructions code))
+                               (addend (if (eq kind :absolute)
+                                           (signed-sap-ref-64 sap offset)
+                                           (signed-sap-ref-32 sap offset))))
   (declare (type index offset))
-  (let ((sap (code-instructions code)))
-    (case flavor
-      (:card-table-index-mask ; the VALUE is nbits, so convert it to an AND mask
-       (setf (sap-ref-32 sap offset) (1- (ash 1 value))))
-      (:layout-id ; layout IDs are signed quantities on x86-64
-       (setf (signed-sap-ref-32 sap offset) value))
-      (:alien-data-linkage-index
-       (setf (sap-ref-32 sap offset) (* value alien-linkage-table-entry-size)))
-      (:alien-code-linkage-index
-       (let ((addend (sap-ref-32 sap offset)))
-         (setf (sap-ref-32 sap offset) (+ (* value alien-linkage-table-entry-size) addend))))
-      (t
-       ;; All x86-64 fixup locations contain an implicit addend at the location
-       ;; to be fixed up. The addend is always zero for certain <KIND,FLAVOR> pairs,
-       ;; but we don't need to assert that.
-       (incf value (if (eq kind :absolute)
-                       (signed-sap-ref-64 sap offset)
-                       (signed-sap-ref-32 sap offset)))
-       (ecase kind
-         (:abs32 ; 32 unsigned bits
-          (setf (sap-ref-32 sap offset) value))
-         (:rel32
-          ;; Replace word with the difference between VALUE and current pc.
-          ;; JMP/CALL are relative to the next instruction,
-          ;; so add 4 bytes for the size of the displacement itself.
-          ;; Relative fixups don't exist with movable code,
-          ;; so in the #-immobile-code case, there's nothing to assert.
-          #+(and immobile-code (not sb-xc-host))
-          (unless (immobile-space-obj-p code)
-            (error "Can't compute fixup relative to movable object ~S" code))
-          (setf (signed-sap-ref-32 sap offset) (- value (+ (sap-int sap) offset 4))))
-         (:absolute
-          ;; These are used for jump tables and are not recorded in %code-fixups.
-          ;; GC knows to adjust the values if code is moved.
-          (setf (sap-ref-64 sap offset) value))))))
-  nil)
+  ;; Depending on flavor, a nonzero value stored at the fixup location is not an optional
+  ;; addend- instead it's an opaque enumerated value further specifying a fixup behavior.
+  (case flavor
+    (:linkage-cell (setf addend 0))
+    ((:foreign :foreign-dataref)
+     ;; VALUE is an _index_ into the linkage table (unlike for other achitectures where it
+     ;; is an address) and ADDEND is a boolean flag. This unique convention in contrast
+     ;; to the other architectures supports relocatable alien linkage space.
+     (setf value
+           (let ((datap (eq flavor :foreign-dataref)))
+             (ecase kind
+               (:abs32
+                ;; If immobile-space exists, :ABS32 foreign fixups occur only from dynamic-space
+                ;; because otherwise a PC-relative fixup is better. In movable code, the table's
+                ;; base address is loaded into RBX so that fixup amount is only the displacement.
+                #+immobile-space (sb-vm::alien-linkage-element-offset value datap)
+                ;; Without immobile space the alien linkage table is acessed based off NIL. The
+                ;; usual call is "LEA RBX, [NIL-disp] ; CALL RBX" where the value in RBX conveys
+                ;; the alien name if undefined.  "CALL [NIL-disp]" also works, skipping an extra
+                ;; JMP, however it can only be used for calls to the C runtime which are always
+                ;; defined. This mode is indicated with ADDEND = +NIL-INDIRECT+.
+                #-immobile-space
+                (let ((datap (or datap (= addend sb-vm::+nil-indirect+))))
+                  (- (sb-vm::alien-linkage-index-to-addr value datap) sb-vm:nil-value)))
+             (:rel32 ; PC-relative
+              ;; Without #+immobile-space, the :REL32 kind is rare- it occurs only when
+              ;; calling from Lisp asm routines to the C runtime.
+              (sb-vm::alien-linkage-index-to-addr value datap))))
+           addend 0)))
+  ;; Preprocess the value based on FLAVOR and the implicit addend at the
+  ;; fixup location.  The addend will be zero for most <KIND,FLAVOR> pairs.
+  (setq value
+        (+ (case flavor
+             (:card-table-index-mask ; the VALUE is nbits, so convert it to a mask
+              (aver (zerop (sap-ref-32 sap offset))) ; enforce zero addend
+              ;; The AND inst uses a 32-bit reg, so the upper 32 bits get cleared, making this the
+              ;; sole place where an imm32 is treated as unsigned. To use 2^32 cards though, the
+              ;; heap would have to be 4TiB for gencgc or 1TiB for pmrgc. Not possible.
+              (setf (sap-ref-32 sap offset) (1- (ash 1 value)))
+              (return-from fixup-code-object))
+             (:linkage-cell
+              (let ((index (ash value word-shift)))
+                #-immobile-space
+                (ecase kind
+                  (:abs32 ; implicitly has a base reg of NULL-TN
+                   (+ (- sb-vm::alien-linkage-space-size)
+                      (- (ash 1 (+ sb-vm::n-linkage-index-bits sb-vm:word-shift)))
+                      (- sb-vm::nil-value-offset)
+                      index)))
+                #+immobile-space
+                (ecase kind
+                  (:rel32 (+ sb-vm::lisp-linkage-space-addr index))
+                  (:abs32 index))))
+             (:assembly-routine
+              (if (eq kind :*abs32) (sb-vm::asm-routine-indirect-address value) value))
+             (t value))
+           addend))
+  (ecase kind
+    ((:abs32 :*abs32) ; 32 signed bits
+     (setf (signed-sap-ref-32 sap offset) value))
+    (:rel32
+     ;; Replace word with the difference between VALUE and current pc.
+     ;; JMP/CALL are relative to the next instruction,
+     ;; so add 4 bytes for the size of the displacement itself.
+     ;; Relative fixups don't exist with movable code,
+     ;; so in the #-immobile-code case, there's nothing to assert.
+     #+(and immobile-code (not sb-xc-host))
+     (unless (immobile-space-obj-p code)
+       (error "Can't compute fixup relative to movable object ~S" code))
+     (setf (signed-sap-ref-32 sap offset) (- value (+ (sap-int sap) offset 4))))
+    (:absolute ; 64-bit jump table target address
+     (setf (sap-ref-64 sap offset) value)))
+  nil))
 
-(defun sb-fasl::pack-fixups-for-reapplication (fixup-notes &aux abs32-fixups imm-fixups)
+;;; There are 3 data streams in the FIXUPS slot:
+;;; 1. linkage table indices
+;;; 2. absolute fixups
+;;; 3. card table mask fixups
+;;; This fuction returns only the latter 2 streams. The first is prepended later.
+(defun sb-c::pack-fixups-for-reapplication (fixup-notes &aux abs32-fixups imm-fixups)
   ;; An absolute fixup is stored in the code header's %FIXUPS slot if it
   ;; references an immobile-space (but not static-space) object.
-  ;; Note that call fixups occur in both :REL32 and :ABS32 kinds. We can ignore the :REL32 kind.
-  (dolist (note fixup-notes (sb-c:pack-code-fixup-locs abs32-fixups nil imm-fixups))
+  (dolist (note fixup-notes (sb-c:pack-code-fixup-locs abs32-fixups imm-fixups))
     (let* ((fixup (fixup-note-fixup note))
            (offset (fixup-note-position note))
            (flavor (fixup-flavor fixup)))
@@ -3398,7 +3622,7 @@
             #+(or permgen immobile-space)
             ((and (eq (fixup-note-kind note) :abs32)
                   (memq flavor ; these all point to fixedobj space
-                        '(:fdefn-call :layout :immobile-symbol :symbol-value)))
+                        '(:layout :immobile-symbol)))
              (push offset abs32-fixups))))))
 
 ;;; Coverage support
@@ -3426,14 +3650,9 @@
 
 (defun parse-2-operands (stmt)
   (let* ((operands (stmt-operands stmt))
-         (first (pop operands))
-         (second (pop operands)))
-    (if (atom (gethash (stmt-mnemonic stmt) sb-assem::*inst-encoder*)) ; no prefixes
-        (values :qword first second)
-        (let ((prefix first)
-              (first second)
-              (second (pop operands)))
-          (values (pick-operand-size prefix first second) first second)))))
+         (first (first operands))
+         (second (second operands)))
+    (values (pick-operand-size (stmt-prefix stmt) first second) first second)))
 
 (defun smaller-of (size1 size2)
   (if (or (eq size1 :dword) (eq size2 :dword)) :dword :qword))
@@ -3457,9 +3676,8 @@
                (location= dst2 dst1)
                (eq size1 :qword)
                (eq size2 :dword))
-      (setf (stmt-operands stmt) `(,+dword-size-prefix+ ,dst1 ,(if (integerp src1)
-                                                                   (ldb (byte 32 0) src1)
-                                                                   src1)))
+      (replace-prefixed stmt +dword-size-prefix+ 'mov
+                        dst1 (if (integerp src1) (ldb (byte 32 0) src1) src1))
       next)))
 
 ;;; "AND r, imm1" + "AND r, imm2" -> "AND r, (imm1 & imm2)"
@@ -3472,38 +3690,74 @@
                (typep src1 '(signed-byte 32))
                (member size2 '(:dword :qword))
                (typep src2 '(signed-byte 32)))
-      (setf (stmt-operands next)
-            `(,(encode-size-prefix (smaller-of size1 size2)) ,dst2 ,(logand src1 src2)))
+      (replace-prefixed next (encode-size-prefix (smaller-of size1 size2))
+                        'and dst2 (logand src1 src2))
       (add-stmt-labels next (stmt-labels stmt))
       (delete-stmt stmt)
       next)))
 
-;;; In "{AND,OR,...} reg, src ; TEST reg, reg ; {JMP,SET} {:z,:nz,:s,:ns}"
+;;; In {AND,OR,...} reg, src ; TEST reg, reg ; {JMP,SET,CMOV} {:z,:nz,:s,:ns,...}
 ;;; the TEST is unnecessary since ALU operations set the Z and S flags.
 ;;; Per the processor manual, TEST clears OF and CF, so presumably
 ;;; there is not a branch-if on either of those flags.
 ;;; It shouldn't be a problem that removal of TEST leaves more flags affected.
-(defpattern "ALU + test" ((add adc sub sbb and or xor neg sar shl shr) (test)) (stmt next)
+
+;; TODO:
+;; add adc sub sbb neg sar shl shr
+;; set OF and CF, and while the code below does check for the next
+;; instruction reading this flag, there might be multiple flag-reading
+;; instructions.
+(defpattern "ALU + test" ((and or xor) (test)) (stmt next)
   (binding* (((size1 dst1 src1) (parse-2-operands stmt))
              ((size2 dst2 src2) (parse-2-operands next))
              (next-next (stmt-next next)))
     (declare (ignore src1))
     (when (and (not (stmt-labels next))
                (gpr-tn-p dst2)
-               (location= dst1 dst2) ; they can have different SCs
+               (location= dst1 dst2)    ; they can have different SCs
                (eq dst2 src2)
                next-next
                ;; Zero shifts do not affect the flags
-               (not (and (memq (stmt-mnemonic stmt) '(sar shl shr))
+               (not (and (memq (stmt-op stmt) '(sar shl shr))
                          (memq (car (last (stmt-operands stmt)))
                                '(:cl 0))))
-               (memq (stmt-mnemonic next-next) '(jmp set))
-               ;; TODO: figure out when it would be correct to omit TEST for the carry flag
-               (case (car (stmt-operands next-next))
-                 ((:s :ns)
-                  (eq size2 size1))
-                 ((:ne :e :nz :z)
-                  (or (eq size2 size1) (and (eq size1 :dword) (eq size2 :qword))))))
+               (let ((flag (cond ((memq (stmt-op next-next) '(jmp set))
+                                  (car (stmt-operands next-next)))
+                                 (t
+                                  (loop for next = next-next then (stmt-next next)
+                                        while next
+                                        do (case (stmt-op next)
+                                             ((mov lea))
+                                             (cmov
+                                              (return (second (stmt-operands next))))
+                                             (t
+                                              (return))))))))
+                 (or (and (memq (stmt-op stmt) '(and xor or)) ;; the same flags are set
+                          (or (eq size2 size1)
+                              (and (memq flag '(:ne :e :nz :z))
+                                   (eq size1 :dword)
+                                   (eq size2 :qword))))
+                     (case flag
+                       ;; TODO: figure out when it would be correct to omit TEST for the carry flag
+                       ((:s :ns)
+                        (eq size2 size1))
+                       ((:ne :e :nz :z)
+                        (or (eq size2 size1) (and (eq size1 :dword) (eq size2 :qword))))
+                       ((:ge :g :le :l
+                         :nl :nle :ng :nge)
+                        (and (eq size2 size1)
+                             ;; Assume there's no overflow for signed arithmetic
+                             (memq (vop-name (sb-assem::stmt-vop stmt))
+                                   '(sb-vm::-/fixnum=>fixnum
+                                     sb-vm::+/fixnum=>fixnum
+                                     sb-vm::-/signed=>signed
+                                     sb-vm::+/signed=>signed
+                                     sb-vm::--c/fixnum=>fixnum
+                                     sb-vm::+-c/fixnum=>fixnum
+                                     sb-vm::--c/signed=>signed
+                                     sb-vm::+-c/signed=>signed
+                                     sb-vm::negate/fixnum
+                                     sb-vm::negate/signed))))))))
       (delete-stmt next)
       next-next)))
 
@@ -3516,9 +3770,9 @@
     (when (and (gpr-tn-p dst1)
                (location= dst2 dst1)
                (eq size1 :qword)
-               (eql src1 (lognot sb-vm:fixnum-tag-mask))
+               (eql src1 (lognot fixnum-tag-mask))
                (member size2 '(:dword :qword))
-               (typep src2 `(integer ,sb-vm:n-fixnum-tag-bits 63)))
+               (typep src2 `(integer ,n-fixnum-tag-bits 63)))
       (add-stmt-labels next (stmt-labels stmt))
       (delete-stmt stmt)
       next)))
@@ -3548,8 +3802,7 @@
         ;; It makes me nervous to think about correctness in that case,
         ;; so I'm constraining this to 31 bits, not 32.
         (when (<= max-dst1-bit-index 30)
-          (setf (stmt-mnemonic stmt) 'shr
-                (stmt-operands stmt) `(,+dword-size-prefix+ ,dst1 ,src1))
+          (replace-prefixed stmt +dword-size-prefix+ 'shr dst1 src1)
           next)))))
 
 (defun reg= (a b) ; Return T if A and B are the same register
@@ -3605,7 +3858,7 @@
            :not-taken)
           ;; I manually examined a sampling of calls to this function
           ;; and did not notice other opportunities to return non-NIL
-          ((conditions :a :eq) :not-taken) ; above to equal
+          ((conditions :a :e) :not-taken) ; above to equal
           ((conditions :a :ne) :taken) ; above to not-equal
           (t nil))))
 
@@ -3623,11 +3876,11 @@
              (and (label-p maybe-label) maybe-label))))
     (do ((stmt starting-stmt (stmt-next stmt)))
         ((null stmt))
-      (when (eq (stmt-mnemonic stmt) 'jmp)
+      (when (eq (stmt-op stmt) 'jmp)
         (let* ((to-label (jmp-target stmt))
                (to-stmt (gethash to-label label->stmt-map)))
           (case (and to-stmt
-                     (eq (stmt-mnemonic to-stmt) 'jmp)
+                     (eq (stmt-op to-stmt) 'jmp)
                      (jmp-target to-stmt)
                      (branch-branch-implication (jmp-cond stmt) (jmp-cond to-stmt)))
             (:taken

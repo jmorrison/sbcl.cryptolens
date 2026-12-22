@@ -22,6 +22,7 @@
 #include "queue.h"
 #include "os.h"
 #include "validate.h"
+#include "var-io.h"
 
 #include <stdio.h>
 #ifndef LISP_FEATURE_WIN32
@@ -29,12 +30,12 @@
 #include <sys/resource.h> // for getrusage()
 #endif
 
-struct unbounded_queue {
+static struct unbounded_queue {
   struct Qblock* head_block;
   struct Qblock* tail_block;
   struct Qblock* recycler;
   long tot_count; // Not used
-} scav_queue;
+} work_queue;
 
 /* Initialized to number of pages in page table
  * and decremented before use. */
@@ -58,19 +59,19 @@ static void gc_enqueue(lispobj object)
 {
     gc_dcheck(is_lisp_pointer(object));
     gc_dcheck(widetag_of(native_pointer(object)) != SIMPLE_FUN_WIDETAG);
-    struct Qblock* block = scav_queue.tail_block;
+    struct Qblock* block = work_queue.tail_block;
     if (block->count == QBLOCK_CAPACITY) {
         struct Qblock* next;
-        next = scav_queue.recycler;
+        next = work_queue.recycler;
         if (next) {
-            scav_queue.recycler = next->next;
+            work_queue.recycler = next->next;
         } else {
             next = (struct Qblock*)get_free_page();
         }
         block = block->next = next;
         block->next = 0;
         block->tail = block->count = 0;
-        scav_queue.tail_block = block;
+        work_queue.tail_block = block;
     }
     block->elements[block->tail] = object;
     if (++block->tail == QBLOCK_CAPACITY) block->tail = 0;
@@ -79,16 +80,16 @@ static void gc_enqueue(lispobj object)
 
 static lispobj gc_dequeue()
 {
-    struct Qblock* block = scav_queue.head_block;
+    struct Qblock* block = work_queue.head_block;
     gc_assert(block->count);
     int index = block->tail - block->count;
     lispobj object = block->elements[index + (index<0 ? QBLOCK_CAPACITY : 0)];
     if (--block->count == 0) {
         struct Qblock* next = block->next;
         if (next) {
-            scav_queue.head_block = next;
-            block->next = scav_queue.recycler;
-            scav_queue.recycler = block;
+            work_queue.head_block = next;
+            block->next = work_queue.recycler;
+            work_queue.recycler = block;
         }
     }
     return object;
@@ -98,26 +99,8 @@ static inline sword_t dword_index(uword_t ptr, uword_t base) {
     return (ptr - base) >> (1+WORD_SHIFT);
 }
 
-/* The "canonical" pointer to an object is usually just the object itself.
- * This is true even for SIMPLE-FUN- we don't need to regard only the code base
- * as canonical. The exception is that LRAs can't be marked because they can't
- * be discovered and marked when marking their containing code */
-static inline lispobj canonical_ptr(lispobj pointer)
-{
-#ifdef RETURN_PC_WIDETAG
-  /* NO_TLS_VALUE is all 1s, and so it might look like it has OTHER_POINTER_LOWTAG
-   * depending on the architecture (the word size, etc), but there is no memory
-   * at 0xff...ff so definitely don't call widetag_of - that won't fly! */
-    if (lowtag_of(pointer)==OTHER_POINTER_LOWTAG
-        && pointer != NO_TLS_VALUE_MARKER
-        && widetag_of(native_pointer(pointer)) == RETURN_PC_WIDETAG)
-        return fun_code_tagged(native_pointer(pointer));
-#endif
-    return pointer;
-}
-
-sword_t fixedobj_index_bit_bias, text_index_bit_bias;
-uword_t *fullcgcmarks;
+static __attribute__((unused)) sword_t fixedobj_index_bit_bias, text_index_bit_bias;
+static uword_t *fullcgcmarks;
 static size_t markbits_size;
 static inline sword_t ptr_to_bit_index(lispobj pointer) {
     if (pointer == NIL) return -1;
@@ -136,7 +119,7 @@ static inline sword_t ptr_to_bit_index(lispobj pointer) {
 /* Return true if OBJ has already survived the current GC. */
 static inline bool pointer_survived_gc_yet(lispobj pointer)
 {
-    sword_t mark_index = ptr_to_bit_index(canonical_ptr(pointer));
+    sword_t mark_index = ptr_to_bit_index(pointer);
     if (mark_index < 0) return 1; // "uninteresting" objects always survive GC
     return (fullcgcmarks[mark_index / N_WORD_BITS] >> (mark_index % N_WORD_BITS)) & 1;
 }
@@ -176,7 +159,6 @@ static void __mark_obj(lispobj pointer)
 {
     lispobj* base;
 
-    pointer = canonical_ptr(pointer);
     sword_t mark_index = ptr_to_bit_index(pointer);
     if (mark_index < 0) {
         if (stray_pointer_detector_fn) stray_pointer_detector_fn(pointer);
@@ -237,9 +219,9 @@ void prepare_for_full_mark_phase()
 {
     free_page = page_table_pages;
     struct Qblock* block = (struct Qblock*)get_free_page();
-    scav_queue.head_block = block;
-    scav_queue.tail_block = block;
-    scav_queue.recycler   = 0;
+    work_queue.head_block = block;
+    work_queue.tail_block = block;
+    work_queue.recycler   = 0;
     block->next = 0;
     block->tail = block->count = 0;
     /* Consume as many bits as cover the entire dynamic space regardless
@@ -266,7 +248,7 @@ void prepare_for_full_mark_phase()
     fullcgcmarks = (void*)os_allocate(markbits_size);
 }
 
-void scav_static_range(lispobj* where, lispobj* end)
+static void enqueue_static_like_range(lispobj* where, lispobj* end)
 {
     while (where < end) {
         lispobj obj = compute_lispobj(where);
@@ -281,12 +263,15 @@ void execute_full_mark_phase()
     struct rusage before, after;
     getrusage(RUSAGE_SELF, &before);
 #endif
-    trace_object((lispobj*)NIL_SYMBOL_SLOTS_START);
-    scav_static_range((lispobj*)STATIC_SPACE_OBJECTS_START, static_space_free_pointer);
-    scav_static_range((lispobj*)PERMGEN_SPACE_START, permgen_space_free_pointer);
+#ifdef T_SYMBOL_SLOTS_START
+    trace_object(T_SYMBOL_SLOTS_START);
+#endif
+    trace_object(NIL_SYMBOL_SLOTS_START);
+    enqueue_static_like_range((lispobj*)STATIC_SPACE_OBJECTS_START, static_space_free_pointer);
+    enqueue_static_like_range((lispobj*)PERMGEN_SPACE_START, permgen_space_free_pointer);
 #ifndef LISP_FEATURE_IMMOBILE_SPACE
     // if NO immobile-space, then text space is equivalent to static space
-    scav_static_range((lispobj*)TEXT_SPACE_START, text_space_highwatermark);
+    enqueue_static_like_range((lispobj*)TEXT_SPACE_START, text_space_highwatermark);
 #endif
     gc_mark_obj(lisp_package_vector);
     gc_mark_obj(lisp_init_function);
@@ -299,9 +284,9 @@ void execute_full_mark_phase()
             trace_object(native_pointer(ptr));
         else
             mark_pair((lispobj*)(ptr - LIST_POINTER_LOWTAG));
-    } while (scav_queue.head_block->count ||
+    } while (work_queue.head_block->count ||
              (test_weak_triggers(pointer_survived_gc_yet, gc_mark_obj) &&
-              scav_queue.head_block->count));
+              work_queue.head_block->count));
     stray_pointer_source_obj = 0;
 
 #ifdef HAVE_GETRUSAGE
@@ -317,7 +302,7 @@ void execute_full_mark_phase()
 #endif
 }
 
-static void local_smash_weak_pointers()
+__attribute__((unused)) static void local_smash_weak_pointers()
 {
     struct weak_pointer *wp, *next_wp;
     for (wp = weak_pointer_chain; wp != WEAK_POINTER_CHAIN_END; wp = next_wp) {
@@ -357,7 +342,7 @@ static void sweep_fixedobj_pages()
     low_page_index_t page;
     uword_t space_base = FIXEDOBJ_SPACE_START;
     sword_t bitmap_index_bias = fixedobj_index_bit_bias;
-    for (page = FIXEDOBJ_RESERVED_PAGES ; ; ++page) {
+    for (page = 0 ; ; ++page) {
         lispobj *obj = fixedobj_page_address(page);
         if (obj >= fixedobj_free_pointer)
             break;
@@ -411,8 +396,9 @@ static void clobber_headered_object(lispobj* addr, sword_t nwords)
     }
 }
 
+__attribute__((unused))
 static uword_t sweep(lispobj* where, lispobj* end,
-                     __attribute__((unused)) uword_t arg)
+                     __attribute__((unused)) void* arg)
 {
     sword_t nwords;
     uword_t space_base = DYNAMIC_SPACE_START;
@@ -443,7 +429,7 @@ static uword_t sweep(lispobj* where, lispobj* end,
 
 #ifndef LISP_FEATURE_MARK_REGION_GC
 static uword_t sweep_possibly_large(lispobj* where, lispobj* end,
-                                    __attribute__((unused)) uword_t arg)
+                                    __attribute__((unused)) void* arg)
 {
     extern void free_large_object(lispobj*, lispobj*);
     if (page_single_obj_p(find_page_index(where))) {
@@ -482,8 +468,7 @@ void execute_full_sweep_phase()
     memset(words_zeroed, 0, sizeof words_zeroed);
 #ifdef LISP_FEATURE_IMMOBILE_SPACE
     sweep_fixedobj_pages();
-    sweep((lispobj*)TEXT_SPACE_START, text_space_highwatermark,
-          (uword_t)words_zeroed);
+    sweep((lispobj*)TEXT_SPACE_START, text_space_highwatermark, words_zeroed);
     // Recompute generation masks for text space
     int npages = (ALIGN_UP((uword_t)text_space_highwatermark, IMMOBILE_CARD_BYTES)
                   - TEXT_SPACE_START) / IMMOBILE_CARD_BYTES;
@@ -494,7 +479,7 @@ void execute_full_sweep_phase()
             text_page_genmask[find_text_page_index(where)]
                 |= (1 << immobile_obj_gen_bits(where));
 #endif
-    walk_generation(sweep_possibly_large, -1, (uword_t)words_zeroed);
+    walk_generation(sweep_possibly_large, -1, words_zeroed);
     if (gencgc_verbose) {
         fprintf(stderr, "[Sweep phase: ");
         int i;

@@ -33,7 +33,7 @@
 (defparameter *prompt* #.*default-prompt*
   "The current prompt string or formatter function.")
 (defparameter *use-short-package-name* t
-  "when T, use the shortnest package nickname in a prompt")
+  "When T, use the shortest package nickname in a prompt.")
 (defparameter *dir-stack* nil
   "The top-level directory stack")
 (defparameter *command-char* #\:
@@ -756,7 +756,7 @@
         (frame-number (when (and (plusp *break-level*)
                                  sb-debug::*current-frame*)
                         (sb-di::frame-number sb-debug::*current-frame*))))
-    (sb-thread::get-foreground)
+    (sb-thread:get-foreground)
     (fresh-line stream)
     (if (functionp *prompt*)
         (write-string (funcall *prompt*

@@ -20,8 +20,7 @@
 (declaim (maybe-inline
           tree-equal %setnth nthcdr nth
           tailp
-          #| union nunion |# ; what the ????
-          intersection nintersection set-difference nset-difference
+          set-difference nset-difference
           set-exclusive-or nset-exclusive-or subsetp acons
           subst subst-if
           ;; NSUBLIS is >400 lines of assembly. How is it helpful to inline?
@@ -262,6 +261,26 @@
               (fast-nthcdr (mod n i) r-i))
            (declare (type fixnum i))))))))
 
+(declaim (inline nthcdr-check-bounds))
+(defun nthcdr-check-bounds (n list start end sequence)
+  (declare (index n))
+  (do ((i n (1- i))
+       (result list (cdr result)))
+      ((not (plusp i)) result)
+    (when (endp result)
+      (sequence-bounding-indices-bad-error sequence start end))))
+
+(declaim (inline reverse-into-vector-to-nthcdr-check-bounds))
+(defun reverse-into-vector-to-nthcdr-check-bounds (n list start end sequence)
+  (declare (index n))
+  (do ((result (make-array n))
+       (i (1- n) (1- i))
+       (cdr list (cdr cdr)))
+      ((< i 0) result)
+    (when (endp cdr)
+      (sequence-bounding-indices-bad-error sequence start end))
+    (setf (aref result i) (car cdr))))
+
 ;;; For [n]butlast
 (defun dotted-nthcdr (n list)
   (declare (fixnum n))
@@ -408,7 +427,8 @@
          (index 0)
          (length (length lists))
          (last (1- length)))
-    (declare (dynamic-extent result))
+    (declare (dynamic-extent result)
+             (sb-c::no-debug result tail))
     (loop
      (cond
        ((< (truly-the index index) last)
@@ -957,117 +977,231 @@
 
      ,@body))
 
-(flet ((hashing-p (notp testp test n1 n2)
-         (declare (index n1 n2))
+(defun string=-hash (string)
+  (sxhash (string string)))
+
+(defun string-equal-hash (string)
+  (psxhash (string string)))
+
+(declaim (inline make-hash-table-for-duplicates))
+(defun make-hash-table-for-duplicates (fun size)
+  (cond ((or (eq fun #'eq)
+             (eq fun #'eql)
+             (eq fun #'equal)
+             (eq fun #'equalp))
+         (make-hash-table :test fun :size size))
+        ((eq fun #'string=)
+         (make-hash-table :test #'string= :hash-function #'string=-hash :size size))
+        ((eq fun #'string-equal)
+         (make-hash-table :test #'string-equal :hash-function #'string-equal-hash :size size))
+        ((or (eq fun #'two-arg-=)
+             (eq fun #'=))
+         (make-hash-table :test #'two-arg-= :hash-function #'psxhash :size size))))
+
+;; return (values short-list long-list short-length (nthcdr short-length long-list))
+(defun shorter-list-length (list1 list2)
+  (let ((length 0)
+        (cdr1 list1)
+        (cdr2 list2))
+    (declare (index length))
+    (loop (cond ((not cdr1)
+                 (return (values list1 list2 length cdr2)))
+                ((not cdr2)
+                 (return (values list2 list1 length cdr1))))
+          (pop cdr1)
+          (pop cdr2)
+          (incf (truly-the index length)))))
+
+(flet ((hashing-p (notp testp test short-length long-nthcdr)
+         (declare (index short-length))
          ;; If there is no TEST-NOT, and both lists are long enough, and the
          ;; test function is that of a standard hash-table, then use a hash-table.
          (and (not notp)
-              ;; no :TEST, or a standard hash-table test
-              (or (not testp)
-                  (eq test #'eql)
-                  (eq test #'eq)
-                  (eq test #'equal)
-                  (eq test #'equalp))
-              (or (and (> n1 20) (> n2 20)) ; both lists are non-short
+              (or (> short-length 20)   ; both lists are non-short
                   ;; or one list is very long, and the other is not tiny
-                  (and (>= n1 3) (>= n2 100))
-                  (and (>= n2 3) (>= n1 100)))))
-       (unionize (testp test key n1 n2 set1 set2)
-         (let ((table (make-hash-table :test (if testp test #'eql)
-                                       :size (+ n1 n2))))
-           (dolist (elt set1)
-             (setf (gethash (apply-key key elt) table) elt))
-           (dolist (elt set2)
-             (setf (gethash (apply-key key elt) table) elt))
-           table)))
+                  (and (>= short-length 3)
+                       (list-of-length-at-least-p long-nthcdr
+                                                  (- 100 short-length))))
+              (make-hash-table-for-duplicates (if testp test #'eql) short-length))))
+  (declare (inline hashing-p))
 
 ;;; "If there is a duplication between list-1 and list-2, only one of the duplicate
 ;;;  instances will be in the result. If either list-1 or list-2 has duplicate entries
 ;;;  within it, the redundant entries might or might not appear in the result."
-;;; Our answer differs based on whether a hash-table is employed or not.
-
 (defun union (list1 list2 &key key (test nil testp) (test-not nil notp))
   "Return the union of LIST1 and LIST2."
-  (declare (explicit-check))
-  (declare (dynamic-extent key test test-not))
+  (declare (dynamic-extent key test test-not)
+           (explicit-check key test test-not))
   (when (and testp notp)
     (error ":TEST and :TEST-NOT were both supplied."))
-  ;; "The result list may be eq to either list-1 or list-2 if appropriate."
-  ;; (and a 1000-element list unioned with NIL should not cons a hash-table)
-  (cond ((null list1) (return-from union list2))
-        ((null list2) (return-from union list1)))
   (with-member-test (member-test)
-    (let ((n1 (length list1))
-          (n2 (length list2)))
-      (if (hashing-p notp testp test n1 n2)
-          ;; "The order of elements in the result do not have to reflect the ordering
-          ;;  of list-1 or list-2 in any way."
-          (loop for k being the hash-values of (unionize testp test key n1 n2 list1 list2)
-                collect k)
-          ;; Start with the initial result being the shorter of the inputs.
-          ;; Search for each element of the longer in the shorter, adding the missing ones.
-          (multiple-value-bind (short long)
-              (if (< n1 n2) (values list1 list2) (values list2 list1))
-            (let ((result short))
-              (dolist (elt long result)
-                (unless (funcall member-test elt short key test)
-                  (push elt result)))))))))
+    ;; "The result list may be eq to either list-1 or list-2 if appropriate."
+    ;; (and a 1000-element list unioned with NIL should not cons a hash-table)
+    (cond ((null list1) (return-from union list2))
+          ((null list2) (return-from union list1)))
+    (multiple-value-bind (short long short-length long-nthcdr)
+        (shorter-list-length list1 list2)
+     (let ((hash-table (hashing-p notp testp test short-length long-nthcdr)))
+       (cond (hash-table
+              (dolist (elt short)
+                (setf (gethash (apply-key key elt) hash-table) t))
+              (let ((result short))
+                (dolist (elt long)
+                  (unless (gethash (apply-key key elt) hash-table)
+                    (push elt result)))
+                result))
+             (t
+              ;; Start with the initial result being the shorter of the inputs.
+              ;; Search for each element of the longer in the shorter, adding the missing ones.
+              (flet ((swapped-test (x y)
+                       (funcall test y x)))
+                (declare (dynamic-extent #'swapped-test))
+                (let ((test (if (eq list1 short)
+                                (and test
+                                     #'swapped-test)
+                                test)))
+                  (let ((result short))
+                    (dolist (elt long result)
+                      (unless (funcall member-test elt short key test)
+                        (push elt result))))))))))))
 
 (defun nunion (list1 list2 &key key (test nil testp) (test-not nil notp))
   "Destructively return the union of LIST1 and LIST2."
-  (declare (explicit-check))
-  (declare (dynamic-extent key test test-not))
+  (declare (dynamic-extent key test test-not)
+           (explicit-check key test test-not))
   (when (and testp notp)
     (error ":TEST and :TEST-NOT were both supplied."))
-  (cond ((null list1) (return-from nunion list2))
-        ((null list2) (return-from nunion list1)))
   (with-member-test (member-test)
-    (binding* ((n1 (length list1))
-               (n2 (length list2))
-               ((short long) (if (< n1 n2) (values list1 list2) (values list2 list1))))
-      (if (hashing-p notp testp test n1 n2)
-          (let ((table (unionize testp test key n1 n2 short long))
-                (union long)
-                (head long))
-            (maphash (lambda (k v)
-                       (declare (ignore k))
-                       (if head
-                           (setf (car head) v
-                                 head (cdr head))
-                           (push v union))) ; easier than re-using cons cells of SHORT
-                     table)
-            union)
-          (do ((orig short)
-               (elt (car long) (car long)))
-              ((endp long) short)
-            (if (funcall member-test elt orig key test)
-                (pop long)
-                (shiftf long (cdr long) short long))))))))
+    (cond ((null list1) (return-from nunion list2))
+          ((null list2) (return-from nunion list1)))
+    (multiple-value-bind (short long short-length long-nthcdr)
+        (shorter-list-length list1 list2)
+      (let ((hash-table (hashing-p notp testp test short-length long-nthcdr)))
+        (cond (hash-table
+               (dolist (elt short)
+                 (setf (gethash (apply-key key elt) hash-table) t))
+               (do ((orig short)
+                    (elt (car long) (car long)))
+                   ((endp long) short)
+                 (if (gethash (apply-key key elt) hash-table)
+                     (pop long)
+                     (shiftf long (cdr long) short long))))
+              (t
+               (flet ((swapped-test (x y)
+                        (funcall (truly-the function test) y x)))
+                 (declare (dynamic-extent #'swapped-test))
+                 (let ((test (if (eq list1 short)
+                                 (and test #'swapped-test)
+                                 test)))
+                   (do ((orig short)
+                        (elt (car long) (car long)))
+                       ((endp long) short)
+                     (if (funcall member-test elt orig key test)
+                         (pop long)
+                         (shiftf long (cdr long) short long)))))))))))
 
 (defun intersection (list1 list2
                      &key key (test nil testp) (test-not nil notp))
   "Return the intersection of LIST1 and LIST2."
-  (declare (explicit-check))
-  (declare (dynamic-extent key test test-not))
+  (declare (dynamic-extent key test test-not)
+           (explicit-check key test test-not))
   (when (and testp notp)
     (error ":TEST and :TEST-NOT were both supplied."))
-  (when (and list1 list2)
+  (with-member-test (member-test)
+    (when (and list1 list2)
+      (multiple-value-bind (short long short-length long-nthcdr)
+          (shorter-list-length list1 list2)
+        (let ((res nil)
+              (hash-table (hashing-p notp testp test short-length long-nthcdr)))
+          (cond (hash-table
+                 (dolist (elt short)
+                   (setf (gethash (apply-key key elt) hash-table) t))
+                 (dolist (elt long)
+                   (when (gethash (apply-key key elt) hash-table)
+                     (push elt res))))
+                (t
+                 (flet ((swapped-test (x y)
+                          (funcall (truly-the function test) y x)))
+                    (declare (dynamic-extent #'swapped-test))
+                   (let ((test (if (eq list1 short)
+                                   test
+                                   (and test #'swapped-test))))
+                     (dolist (elt short)
+                       (when (funcall member-test elt long key test)
+                         (push elt res)))))))
+          res)))))
+
+(defun length-intersection (list1 list2
+                            &key key (test nil testp) (test-not nil notp))
+  (declare (dynamic-extent key test test-not)
+           (explicit-check key test test-not)
+           (optimize speed))
+  (when (and testp notp)
+    (error ":TEST and :TEST-NOT were both supplied."))
+  (let ((length 0))
+    (declare (fixnum length))
     (with-member-test (member-test)
-      (let ((res nil))
-        (dolist (elt list1)
-          (when (funcall member-test elt list2 key test)
-            (push elt res)))
-        res))))
+      (when (and list1 list2)
+        (multiple-value-bind (short long short-length long-nthcdr)
+            (shorter-list-length list1 list2)
+          (let ((hash-table (hashing-p notp testp test short-length long-nthcdr)))
+            (cond (hash-table
+                   (dolist (elt short)
+                     (setf (gethash (apply-key key elt) hash-table) t))
+                   (dolist (elt long)
+                     (when (gethash (apply-key key elt) hash-table)
+                       (incf (truly-the index length)))))
+                  (t
+                   (flet ((swapped-test (x y)
+                            (funcall (truly-the function test) y x)))
+                     (declare (dynamic-extent #'swapped-test))
+                     (let ((test (if (eq list1 short)
+                                     test
+                                     (and test #'swapped-test))))
+                       (dolist (elt short)
+                         (when (funcall member-test elt long key test)
+                           (incf (truly-the index length))))))))))))
+    length))
+
+;;; A boolean variant
+(defun intersection-p (list1 list2
+                       &key key (test nil testp) (test-not nil notp))
+  (declare (dynamic-extent key test test-not)
+           (explicit-check key test test-not))
+  (when (and testp notp)
+    (error ":TEST and :TEST-NOT were both supplied."))
+  (with-member-test (member-test)
+    (when (and list1 list2)
+      (multiple-value-bind (short long short-length long-nthcdr)
+          (shorter-list-length list1 list2)
+        (let ((hash-table (hashing-p notp testp test short-length long-nthcdr)))
+          (cond (hash-table
+                 (dolist (elt short)
+                   (setf (gethash (apply-key key elt) hash-table) t))
+                 (dolist (elt long)
+                   (when (gethash (apply-key key elt) hash-table)
+                     (return-from intersection-p t))))
+                (t
+                 (flet ((swapped-test (x y)
+                          (funcall (truly-the function test) y x)))
+                   (declare (dynamic-extent #'swapped-test))
+                   (let ((test (if (eq list1 short)
+                                   test
+                                   (and test #'swapped-test))))
+                     (dolist (elt short)
+                       (when (funcall member-test elt long key test)
+                         (return-from intersection-p t)))))))
+          nil))))))
 
 (defun nintersection (list1 list2
                       &key key (test nil testp) (test-not nil notp))
   "Destructively return the intersection of LIST1 and LIST2."
-  (declare (explicit-check))
-  (declare (dynamic-extent key test test-not))
+  (declare (dynamic-extent key test test-not)
+           (explicit-check key test test-not))
   (when (and testp notp)
     (error ":TEST and :TEST-NOT were both supplied."))
-  (when (and list1 list2)
-    (with-member-test (member-test)
+  (with-member-test (member-test)
+    (when (and list1 list2)
       (let ((res nil)
             (list1 list1))
         (do () ((endp list1))
@@ -1079,46 +1213,48 @@
 (defun set-difference (list1 list2
                        &key key (test nil testp) (test-not nil notp))
   "Return the elements of LIST1 which are not in LIST2."
-  (declare (explicit-check))
-  (declare (dynamic-extent key test test-not))
+  (declare (dynamic-extent key test test-not)
+           (explicit-check key test test-not))
   (when (and testp notp)
     (error ":TEST and :TEST-NOT were both supplied."))
-  (if list2
-      (with-member-test (member-test)
+  (with-member-test (member-test)
+    (if list2
         (let ((res nil))
           (dolist (elt list1)
             (unless (funcall member-test elt list2 key test)
               (push elt res)))
-          res))
-      list1))
+          res)
+        list1)))
 
 (defun nset-difference (list1 list2
                         &key key (test nil testp) (test-not nil notp))
   "Destructively return the elements of LIST1 which are not in LIST2."
-  (declare (explicit-check))
-  (declare (dynamic-extent key test test-not))
+  (declare (dynamic-extent key test test-not)
+           (explicit-check key test test-not))
   (when (and testp notp)
     (error ":TEST and :TEST-NOT were both supplied."))
-  (if list2
-      (with-member-test (member-test)
+  (with-member-test (member-test)
+    (if list2
         (let ((res nil)
               (list1 list1))
           (do () ((endp list1))
             (if (funcall member-test (car list1) list2 key test)
                 (setf list1 (cdr list1))
                 (shiftf list1 (cdr list1) res list1)))
-          res))
-      list1))
+          res)
+        list1)))
 
 (defun set-exclusive-or (list1 list2
                          &key key (test nil testp) (test-not nil notp))
   "Return new list of elements appearing exactly once in LIST1 and LIST2."
-  (declare (explicit-check))
-  (declare (dynamic-extent key test test-not))
+  (declare (dynamic-extent key test test-not)
+           (explicit-check key test test-not))
   (when (and testp notp)
     (error ":TEST and :TEST-NOT were both supplied."))
   (let ((result nil))
     (with-member-test (member-test)
+      (cond ((null list1) (return-from set-exclusive-or list2))
+            ((null list2) (return-from set-exclusive-or list1)))
       (dolist (elt list1)
         (unless (funcall member-test elt list2 key test)
           (push elt result)))
@@ -1136,14 +1272,16 @@
                           &key key (test #'eql testp) (test-not #'eql notp))
   "Destructively return a list with elements which appear but once in LIST1
    and LIST2."
-  (declare (explicit-check))
-  (declare (dynamic-extent key test test-not))
+  (declare (dynamic-extent key test test-not)
+           (explicit-check key test test-not))
   (when (and testp notp)
     (error ":TEST and :TEST-NOT were both supplied."))
   (let ((key (and key (%coerce-callable-to-fun key)))
         (test (if testp (%coerce-callable-to-fun test) test))
         (test-not (if notp (%coerce-callable-to-fun test-not) test-not)))
     (declare (type function test test-not))
+    (cond ((null list1) (return-from nset-exclusive-or list2))
+          ((null list2) (return-from nset-exclusive-or list1)))
     ;; The outer loop examines LIST1 while the inner loop examines
     ;; LIST2. If an element is found in LIST2 "equal" to the element
     ;; in LIST1, both are spliced out. When the end of LIST1 is
@@ -1195,8 +1333,8 @@
 
 (defun subsetp (list1 list2 &key key (test #'eql testp) (test-not nil notp))
   "Return T if every element in LIST1 is also in LIST2."
-  (declare (explicit-check))
-  (declare (dynamic-extent key test test-not))
+  (declare (dynamic-extent key test test-not)
+           (explicit-check key test test-not))
   (when (and testp notp)
     (error ":TEST and :TEST-NOT were both supplied."))
   (with-member-test (member-test)
@@ -1467,6 +1605,10 @@
       (funcall test x target))
   (def (test-not)
       (not (funcall test-not x target))))
+
+(defun sys-tlab-adjoin-eq (item list)
+  (declare (sb-c::tlab :system))
+  (if (memq item list) list (cons item list)))
 
 (defun sys-tlab-append (a b)
   (declare (sb-c::tlab :system))

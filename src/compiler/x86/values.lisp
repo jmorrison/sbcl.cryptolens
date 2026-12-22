@@ -79,7 +79,6 @@
 (define-vop (values-list)
   (:args (arg :scs (descriptor-reg) :target list))
   (:arg-types list)
-  (:policy :fast-safe)
   (:results (start :scs (any-reg))
             (count :scs (any-reg)))
   (:temporary (:sc descriptor-reg :from (:argument 0) :to (:result 1)) list)
@@ -130,8 +129,7 @@
 
     (move loop-index count)
     (inst mov start esp-tn)
-    (inst test ecx-tn ecx-tn)
-    (inst jmp :z done)  ; check for 0 count?
+    (inst jecxz done)  ; check for 0 count?
 
     (inst sub esp-tn count)
     (inst sub src count)

@@ -13,48 +13,46 @@
 
 ;;;; unary operations.
 
-(define-vop (fast-safe-arith-op)
-  (:policy :fast-safe))
 
-(define-vop (fixnum-unop fast-safe-arith-op)
+(define-vop (fixnum-unop)
   (:args (x :scs (any-reg)))
   (:results (res :scs (any-reg)))
   (:note "inline fixnum arithmetic")
   (:arg-types tagged-num)
   (:result-types tagged-num))
 
-(define-vop (signed-unop fast-safe-arith-op)
+(define-vop (signed-unop)
   (:args (x :scs (signed-reg)))
   (:results (res :scs (signed-reg)))
   (:note "inline (signed-byte 64) arithmetic")
   (:arg-types signed-num)
   (:result-types signed-num))
 
-(define-vop (unsigned-unop fast-safe-arith-op)
+(define-vop (unsigned-unop)
   (:args (x :scs (unsigned-reg)))
   (:results (res :scs (unsigned-reg)))
   (:note "inline (unsigned-byte 64) arithmetic")
   (:arg-types unsigned-num)
   (:result-types unsigned-num))
 
-(define-vop (fast-negate/fixnum fixnum-unop)
+(define-vop (negate/fixnum fixnum-unop)
   (:translate %negate)
   (:generator 1
     (inst neg res x)))
 
-(define-vop (fast-negate/signed signed-unop)
+(define-vop (negate/signed signed-unop)
   (:translate %negate)
   (:generator 2
     (inst neg res x)))
 
-(define-vop (fast-negate/unsigned signed-unop)
+(define-vop (negate/unsigned signed-unop)
   (:args (x :scs (unsigned-reg)))
   (:arg-types unsigned-num)
   (:translate %negate)
   (:generator 3
     (inst neg res x)))
 
-(define-vop (fast-negate/signed-unsigned signed-unop)
+(define-vop (negate/signed-unsigned signed-unop)
   (:results (res :scs (unsigned-reg)))
   (:result-types unsigned-num)
   (:translate %negate)
@@ -64,7 +62,6 @@
 (define-modular-fun %negate-mod64 (x) %negate :untagged nil 64)
 (define-vop (%negate-mod64)
   (:translate %negate-mod64)
-  (:policy :fast-safe)
   (:args (x :scs (unsigned-reg)))
   (:arg-types unsigned-num)
   (:results (r :scs (unsigned-reg)))
@@ -73,17 +70,17 @@
     (inst neg r x)))
 
 (define-modular-fun %negate-modfx (x) %negate :tagged t #.n-fixnum-bits)
-(define-vop (%negate-modfx fast-negate/fixnum)
+(define-vop (%negate-modfx negate/fixnum)
   (:translate %negate-modfx))
 
-(define-vop (fast-lognot/fixnum fixnum-unop)
+(define-vop (lognot/fixnum fixnum-unop)
   (:args (x :scs (any-reg)))
   (:arg-types tagged-num)
   (:translate lognot)
   (:generator 1
     (inst eor res x (lognot n-fixnum-tag-bits))))
 
-(define-vop (fast-lognot/signed signed-unop)
+(define-vop (lognot/signed signed-unop)
   (:translate lognot)
   (:generator 2
     (inst mvn res x)))
@@ -93,7 +90,7 @@
 
 ;;; Assume that any constant operand is the second arg...
 
-(define-vop (fast-fixnum-binop fast-safe-arith-op)
+(define-vop (fixnum-binop)
   (:args (x :scs (any-reg))
          (y :scs (any-reg)))
   (:arg-types tagged-num tagged-num)
@@ -101,7 +98,7 @@
   (:result-types tagged-num)
   (:note "inline fixnum arithmetic"))
 
-(define-vop (fast-unsigned-binop fast-safe-arith-op)
+(define-vop (unsigned-binop)
   (:args (x :scs (unsigned-reg))
          (y :scs (unsigned-reg)))
   (:arg-types unsigned-num unsigned-num)
@@ -109,7 +106,7 @@
   (:result-types unsigned-num)
   (:note "inline (unsigned-byte 64) arithmetic"))
 
-(define-vop (fast-signed-binop fast-safe-arith-op)
+(define-vop (signed-binop)
   (:args (x :scs (signed-reg))
          (y :scs (signed-reg)))
   (:arg-types signed-num signed-num)
@@ -117,21 +114,21 @@
   (:result-types signed-num)
   (:note "inline (signed-byte 64) arithmetic"))
 
-(define-vop (fast-fixnum-binop-c fast-safe-arith-op)
+(define-vop (fixnum-binop-c)
   (:args (x :scs (any-reg)))
   (:info y)
   (:results (r :scs (any-reg)))
   (:result-types tagged-num)
   (:note "inline fixnum arithmetic"))
 
-(define-vop (fast-unsigned-binop-c fast-safe-arith-op)
+(define-vop (unsigned-binop-c)
   (:args (x :scs (unsigned-reg)))
   (:info y)
   (:results (r :scs (unsigned-reg)))
   (:result-types unsigned-num)
   (:note "inline (unsigned-byte 64) arithmetic"))
 
-(define-vop (fast-signed-binop-c fast-safe-arith-op)
+(define-vop (signed-binop-c)
   (:args (x :scs (signed-reg)))
   (:info y)
   (:results (r :scs (signed-reg)))
@@ -160,13 +157,17 @@
                           (constant-fixnum-transform constant-transform)
                           negative-op)
   `(progn
-     (define-vop (,(symbolicate 'fast- translate '/fixnum=>fixnum)
-                  fast-fixnum-binop)
+     (define-vop (,(symbolicate translate '/fixnum=>fixnum)
+                  fixnum-binop)
+       (:args (x :scs (any-reg))
+              (y :scs (any-reg signed-reg unsigned-reg)))
        (:translate ,translate)
        (:generator 2
-         (inst ,op r x y)))
-     (define-vop (,(symbolicate 'fast- translate '-c/fixnum=>fixnum)
-                  fast-fixnum-binop-c)
+         (inst ,op r x (if (sc-is y any-reg)
+                           y
+                           (lsl y n-fixnum-tag-bits)))))
+     (define-vop (,(symbolicate translate '-c/fixnum=>fixnum)
+                  fixnum-binop-c)
        (:arg-types tagged-num
                    (:constant ,(if (eq constant-fixnum-test 'fixnum)
                                   'fixnum
@@ -180,13 +181,13 @@
                (t
                 (let ((imm (,constant-fixnum-transform (fixnumize y))))
                   (inst ,constant-op r x imm))))))
-     (define-vop (,(symbolicate 'fast- translate '/signed=>signed)
-                  fast-signed-binop)
+     (define-vop (,(symbolicate translate '/signed=>signed)
+                  signed-binop)
        (:translate ,translate)
        (:generator ,(1+ untagged-penalty)
          (inst ,op r x y)))
-     (define-vop (,(symbolicate 'fast- translate '-c/signed=>signed)
-                  fast-signed-binop-c)
+     (define-vop (,(symbolicate translate '-c/signed=>signed)
+                  signed-binop-c)
        (:translate ,translate)
        (:arg-types signed-num
                      (:constant (satisfies ,constant-test)))
@@ -196,13 +197,13 @@
                          (inst ,negative-op r x (,constant-transform (- y))))))
                (t
                 (inst ,constant-op r x (,constant-transform y))))))
-     (define-vop (,(symbolicate 'fast- translate '/unsigned=>unsigned)
-                  fast-unsigned-binop)
+     (define-vop (,(symbolicate translate '/unsigned=>unsigned)
+                  unsigned-binop)
        (:translate ,translate)
        (:generator ,(1+ untagged-penalty)
          (inst ,op r x y)))
-     (define-vop (,(symbolicate 'fast- translate '-c/unsigned=>unsigned)
-                  fast-unsigned-binop-c)
+     (define-vop (,(symbolicate translate '-c/unsigned=>unsigned)
+                  unsigned-binop-c)
        (:translate ,translate)
        (:arg-types unsigned-num
                    (:constant (satisfies ,constant-test)))
@@ -217,42 +218,123 @@
   :negative-op sub)
 (define-binop - 4 sub :constant-test abs-add-sub-immediate-p :constant-fixnum-test fixnum-abs-add-sub-immediate-p
   :negative-op add)
-(define-binop logand 2 and
-  :constant-fixnum-test fixnum
-  :constant-fixnum-transform (lambda (x)
-                               (cond ((encode-logical-immediate x)
-                                      x)
-                                     ((let ((tagged (logior x fixnum-tag-mask)))
-                                        (and (encode-logical-immediate tagged)
-                                             tagged)))
-                                     ((and (typep x '(unsigned-byte 32))
-                                           (encode-logical-immediate x 32))
-                                      (setf r (32-bit-reg r))
-                                      x)
-                                     ((and (typep x '(unsigned-byte 32))
-                                           (let ((tagged (logior x fixnum-tag-mask)))
-                                             (when (encode-logical-immediate tagged 32)
-                                               (setf r (32-bit-reg r))
-                                               tagged))))
-                                     (t
-                                      (load-immediate-word tmp-tn x nil t)))))
 (define-binop logior 2 orr)
 (define-binop logxor 2 eor)
 
-(define-vop (fast-/unsigned-signed fast-safe-arith-op)
+(define-vop (logand/fixnum=>fixnum fixnum-binop)
+  (:translate logand)
+  (:generator 2
+    (inst and r x y)))
+
+(define-vop (logand/signed=>signed signed-binop)
+  (:translate logand)
+  (:generator 3
+    (inst and r x y)))
+
+(define-vop (logand/unsigned=>unsigned unsigned-binop)
+  (:translate logand)
+  (:generator 3
+    (inst and r x y)))
+
+(define-vop (logand-c/fixnum=>fixnum fixnum-binop-c)
+  (:arg-types tagged-num (:constant fixnum))
+  (:arg-refs x-ref)
+  (:translate logand)
+  (:generator 1
+    (block nil
+      (let* ((y-untagged y)
+             (y (fixnumize y))
+             (imm
+               (flet ((try-imm (y)
+                        (cond ((encode-logical-immediate y) y)
+                              ((let ((tagged (logior y fixnum-tag-mask)))
+                                 (and (encode-logical-immediate tagged) tagged)))
+                              ((and (typep y '(unsigned-byte 32))
+                                    (encode-logical-immediate y 32))
+                               (setf r (32-bit-reg r))
+                               y)
+                              ((and (typep y '(unsigned-byte 32))
+                                    (let ((tagged (logior y fixnum-tag-mask)))
+                                      (when (encode-logical-immediate tagged 32)
+                                        (setf r (32-bit-reg r))
+                                        tagged)))))))
+                 (cond ((try-imm y))
+                       ((let ((width (sb-c::unsigned-type-width (tn-ref-type x-ref))))
+                          (or (and width
+                                   (incf width n-fixnum-tag-bits)
+                                   ;; Try putting 1 where X already has 0
+                                   (let ((extended (dpb -1 (byte (- 64 width) width) y)))
+                                     (or (try-imm extended)
+                                         (and (< width 32)
+                                              (try-imm (dpb -1 (byte (- 32 width) width) y))))))
+                              (load-immediate-word tmp-tn y t t)
+                              ;; Use BIC if the inverted constant can be loaded with one instruction
+                              (let ((inverted (ash (ldb (byte (or width
+                                                                  n-fixnum-bits) 0)
+                                                        (lognot y-untagged))
+                                                   n-fixnum-tag-bits)))
+                                (when (load-immediate-word tmp-tn inverted t t)
+                                  (inst bic r x tmp-tn)
+                                  (return))))))
+                       ((load-immediate-word tmp-tn y nil t))))))
+        (inst and r x imm)))))
+
+(define-vop (logand-c/signed=>signed signed-binop-c)
+  (:translate logand)
+  (:arg-refs x-ref)
+  (:arg-types signed-num (:constant integer))
+  (:generator 2
+    (block nil
+      (let* ((imm
+               (flet ((try-imm (y)
+                        (cond ((encode-logical-immediate y) y)
+                              ((and (typep y '(unsigned-byte 32))
+                                    (encode-logical-immediate y 32))
+                               (setf r (32-bit-reg r))
+                               y))))
+                 (cond ((try-imm y))
+                       ((let ((width (sb-c::unsigned-type-width (tn-ref-type x-ref))))
+                          (or (and width
+                                   ;; Try putting 1 where X already has 0
+                                   (let ((extended (dpb -1 (byte (- 64 width) width) y)))
+                                     (or (try-imm extended)
+                                         (and (<= width 32)
+                                              (try-imm (dpb -1 (byte (- 32 width) width) y))))))
+                              (load-immediate-word tmp-tn y t)
+                              ;; Use BIC if the inverted constant can be loaded with one instruction
+                              (let ((inverted (ldb (byte (or width
+                                                             n-fixnum-bits) 0)
+                                                   (lognot y))))
+                                (when (load-immediate-word tmp-tn inverted t)
+                                  (inst bic r x tmp-tn)
+                                  (return))))))
+                       ((load-immediate-word tmp-tn y))))))
+        (inst and r x imm)))))
+
+(define-vop (logand-c/unsigned=>unsigned logand-c/signed=>signed)
+  (:args (x :scs (unsigned-reg)))
+  (:results (r :scs (unsigned-reg)))
+  (:result-types unsigned-num)
+  (:arg-types unsigned-num (:constant (satisfies encode-logical-immediate))))
+
+(define-vop (-/unsigned-signed)
   (:translate -)
   (:args (x :scs (unsigned-reg signed-reg))
-         (y :scs (unsigned-reg signed-reg)))
+         (y :scs (unsigned-reg signed-reg (immediate (abs-add-sub-immediate-p (tn-value tn))))))
   (:arg-types (:or unsigned-num signed-num) (:or unsigned-num signed-num))
   (:results (r :scs (unsigned-reg signed-reg)))
   (:result-types (:or unsigned-num signed-num))
   (:generator 6
-    (inst sub r x y)))
+    (if (sc-is y immediate)
+        (inst add-sub r x (- (tn-value y)))
+        (inst sub r x y))))
 
-(define-vop (fast+/unsigned-signed fast-/unsigned-signed)
+(define-vop (+/unsigned-signed -/unsigned-signed)
   (:translate +)
   (:generator 6
-    (inst add r x y)))
+    (if (sc-is y immediate)
+        (inst add-sub r x (tn-value y))
+        (inst add r x y))))
 
 (define-binop logandc2 2 bic
   :constant-test bic-encode-immediate
@@ -260,10 +342,14 @@
   :constant-op and
   :constant-transform bic-mask)
 
-(define-vop (fast-logandc2/unsigned-signed=>unsigned fast-logandc2/unsigned=>unsigned)
+(define-vop (logandc2/unsigned-signed=>unsigned logandc2/unsigned=>unsigned)
   (:args (x :scs (unsigned-reg))
          (y :scs (signed-reg)))
   (:arg-types unsigned-num signed-num))
+
+(define-modular-fun logandc2-mod64 (x y) logandc2 :untagged nil 64)
+(define-vop (logandc2-mod64/unsigned=>unsigned logandc2/unsigned=>unsigned)
+  (:translate logandc2-mod64))
 
 ;; (define-binop logorc2 2 orn
 ;;   :constant-test bic-encode-immediate
@@ -271,7 +357,7 @@
 ;;   :constant-op orr
 ;;   :constant-transform bic-mask)
 
-(define-vop (fast-logior-unsigned-signed=>signed fast-safe-arith-op)
+(define-vop (logior-unsigned-signed=>signed)
   (:args (x :scs (unsigned-reg))
          (y :scs (signed-reg)))
   (:arg-types unsigned-num signed-num)
@@ -282,7 +368,7 @@
   (:generator 3
     (inst orr r x y)))
 
-(define-vop (fast-logior-signed-unsigned=>signed fast-safe-arith-op)
+(define-vop (logior-signed-unsigned=>signed)
   (:args (x :scs (signed-reg))
          (y :scs (unsigned-reg)))
   (:arg-types signed-num unsigned-num)
@@ -293,9 +379,58 @@
   (:generator 3
     (inst orr r x y)))
 
+(define-vop (logior-signed-unsigned=>integer)
+  (:args (x :scs (signed-reg any-reg) :to :save)
+         (y :scs (unsigned-reg)))
+  (:arg-refs x-ref)
+  (:arg-types signed-num unsigned-num)
+  (:results (r :scs (descriptor-reg)))
+  (:translate logior)
+  (:temporary (:sc unsigned-reg) low)
+  (:temporary (:sc unsigned-reg) header)
+  (:temporary (:scs (non-descriptor-reg) :offset lr-offset) lr)
+  (:vop-var vop)
+  (:generator 10
+    (let ((fixnum (csubtypep (tn-ref-type x-ref) (specifier-type 'fixnum))))
+      (assemble ()
+        ;; Untag here or instcombine thinks all logior VOPs
+        ;; use their operands once
+        (inst orr low y (if (sc-is x any-reg)
+                            (asr x n-fixnum-tag-bits)
+                            x))
+        (if fixnum
+            (inst add r low low)
+            (inst adds r low low))
+        (inst mov header (bignum-header-for-length 1))
+        (inst tbnz x 63 (if fixnum
+                            done
+                            negative))
+        (inst tst low (ash (1- (ash 1 (- n-word-bits
+                                         n-positive-fixnum-bits)))
+                           n-positive-fixnum-bits))
+        (inst b :eq done)
+        (inst tbz low 63 allocate)
+        (inst mov header (bignum-header-for-length 2))
+        (inst b allocate)
+        negative
+        (unless fixnum
+          (inst b :vc DONE))
+        allocate
+        (with-fixed-allocation
+            (r lr nil (+ 2 bignum-digits-offset))
+          (storew-pair header 0 low bignum-digits-offset tmp-tn)
+          (storew zr-tn tmp-tn 2))
+        DONE))))
+
+(define-vop (logior-unsigned-signed=>integer logior-signed-unsigned=>integer)
+  (:args (y :scs (unsigned-reg))
+         (x :scs (signed-reg)))
+  (:arg-refs nil x-ref)
+  (:arg-types unsigned-num signed-num))
+
 ;;; Multiplication
 
-(define-vop (fast-*/fixnum=>fixnum fast-fixnum-binop)
+(define-vop (*/fixnum=>fixnum fixnum-binop)
   (:args (x :scs (any-reg))
          (y :scs (signed-reg immediate))) ;; one operand needs to be untagged
   (:translate *)
@@ -319,7 +454,11 @@
                (setf y tmp-tn))
              (inst mul r x y))))))
 
-(define-vop (fast-*/signed=>signed fast-*/fixnum=>fixnum)
+(define-vop (*/signed-fixnum=>fixnum */fixnum=>fixnum)
+  (:args (y :scs (signed-reg))
+         (x :scs (any-reg))))
+
+(define-vop (*/signed=>signed */fixnum=>fixnum)
   (:args (x :scs (signed-reg))
          (y :scs (signed-reg immediate)))
   (:arg-types signed-num signed-num)
@@ -328,7 +467,7 @@
   (:note "inline (signed-byte 64) arithmetic")
   (:variant-cost 3))
 
-(define-vop (fast-*/unsigned=>unsigned fast-*/fixnum=>fixnum)
+(define-vop (*/unsigned=>unsigned */fixnum=>fixnum)
   (:args (x :scs (unsigned-reg))
          (y :scs (unsigned-reg immediate)))
   (:arg-types unsigned-num unsigned-num)
@@ -338,7 +477,7 @@
   (:variant-cost 3))
 
 ;;; Division
-(define-vop (fast-truncate/signed=>signed fast-safe-arith-op)
+(define-vop (truncate/signed=>signed)
   (:translate truncate)
   (:args (x :scs (signed-reg) :to :result)
          (y :scs (signed-reg) :to :result))
@@ -360,7 +499,7 @@
     (unless (eq (tn-kind rem) :unused)
      (inst msub rem quo y x))))
 
-(define-vop (fast-truncate/unsigned=>unsigned fast-safe-arith-op)
+(define-vop (truncate/unsigned=>unsigned)
   (:translate truncate)
   (:args (x :scs (unsigned-reg) :to :result)
          (y :scs (unsigned-reg) :to :result))
@@ -382,12 +521,14 @@
     (unless (eq (tn-kind rem) :unused)
       (inst msub rem quo y x))))
 
-(define-vop (fast-truncate/signed-unsigned=>signed fast-safe-arith-op)
+(define-vop (truncate/signed-unsigned=>signed)
   (:translate truncate)
-  (:args (x :scs (signed-reg) :to :result)
+  (:args (x :scs (signed-reg (immediate
+                              (minusp (tn-value tn))))
+            :to :result)
          (y :scs (unsigned-reg) :to :result))
   (:arg-types signed-num unsigned-num)
-  (:arg-refs nil y-ref)
+  (:arg-refs x-ref y-ref)
   (:results (quo :scs (signed-reg) :from :eval)
             (rem :scs (signed-reg) :from :eval))
   (:optional-results rem)
@@ -396,16 +537,42 @@
   (:vop-var vop)
   (:save-p :compute-only)
   (:generator 34
-    (when (types-equal-or-intersect (tn-ref-type y-ref)
-                                    (specifier-type '(eql 0)))
-      (let ((zero (generate-error-code vop 'division-by-zero-error x)))
-        (inst cbz y zero)))
-    (inst cmp x 0)
-    (inst csneg tmp-tn x x :ge)
-    (inst udiv quo tmp-tn y)
-    (inst csneg quo quo quo :ge)
+    (let ((zero (when (types-equal-or-intersect (tn-ref-type y-ref)
+                                                (specifier-type '(eql 0)))
+                  (let ((error-x x))
+                    (generate-error-code+
+                     (when (sc-is x immediate)
+                       (setf error-x (make-random-tn (sc-or-lose 'signed-reg)
+                                                     (tn-offset tmp-tn)))
+                       (lambda ()
+                         (inst neg tmp-tn tmp-tn)))
+                     vop 'division-by-zero-error error-x)))))
+      (when zero
+        (inst cbz y zero))
+      (cond ((or (sc-is x immediate)
+                 (csubtypep (tn-ref-type x-ref) (specifier-type '(integer * 0))))
+             (if (sc-is x immediate)
+                 (load-immediate-word tmp-tn (- (tn-value x)))
+                 (inst neg tmp-tn x))
+             (inst udiv quo tmp-tn y)
+             (inst neg quo quo))
+            (t
+             (inst cmp x 0)
+             (inst csneg tmp-tn x x :ge)
+             (inst udiv quo tmp-tn y)
+             (inst csneg quo quo quo :ge))))
     (unless (eq (tn-kind rem) :unused)
+      (when (sc-is x immediate)
+        (or (load-immediate-word tmp-tn (tn-value x) t)
+            (inst neg tmp-tn tmp-tn))
+        (setf x tmp-tn))
       (inst msub rem quo y x))))
+
+(define-vop (truncate-mod64 truncate/signed=>signed)
+  (:translate truncate-mod64)
+  (:results (quo :scs (unsigned-reg) :from :eval)
+            (rem :scs (signed-reg) :from :eval))
+  (:result-types unsigned-num signed-num))
 
 (defun power-of-two-p (x)
   (and (typep x 'signed-word)
@@ -413,7 +580,7 @@
          (and (> abs 1)
               (= (logcount abs) 1)))))
 
-(define-vop (truncate/signed-power-of-two fast-safe-arith-op)
+(define-vop (truncate/signed-power-of-two)
   (:translate truncate)
   (:args (x :scs (signed-reg) :to :result))
   (:arg-types signed-num (:constant (satisfies power-of-two-p)))
@@ -477,21 +644,13 @@
                  (inst sub rem x rem)))))))
 
 ;;;
-(define-vop (fast-lognor/fixnum=>fixnum fast-fixnum-binop)
-  (:translate lognor)
-  (:args (x :scs (any-reg))
-         (y :scs (any-reg)))
-  (:generator 3
-    (inst orr r x y)
-    (inst eor r r (lognot fixnum-tag-mask))))
-
-(define-vop (fast-logand/signed-unsigned=>unsigned fast-logand/unsigned=>unsigned)
+(define-vop (logand/signed-unsigned=>unsigned logand/unsigned=>unsigned)
   (:args (x :scs (signed-reg))
          (y :scs (unsigned-reg)))
   (:arg-types signed-num unsigned-num)
   (:translate logand))
 
-(define-vop (fast-logand/unsigned-signed=>unsigned fast-logand/unsigned=>unsigned)
+(define-vop (logand/unsigned-signed=>unsigned logand/unsigned=>unsigned)
   (:args (x :scs (unsigned-reg))
          (y :scs (signed-reg)))
   (:arg-types unsigned-num signed-num)
@@ -502,7 +661,7 @@
        (or (encode-logical-immediate x)
            (= x most-positive-word))))
 
-(define-vop (fast-logand-c/signed-unsigned=>unsigned fast-logand-c/unsigned=>unsigned)
+(define-vop (logand-c/signed-unsigned=>unsigned logand-c/unsigned=>unsigned)
   (:args (x :scs (signed-reg)))
   (:arg-types signed-num (:constant (satisfies logical-immediate-or-word-mask)))
   (:translate logand)
@@ -522,9 +681,8 @@
 
 ;;; Shifting
 
-(define-vop (fast-ash-right-c/fixnum=>fixnum)
+(define-vop (ash-right-c/fixnum=>fixnum)
   (:translate ash)
-  (:policy :fast-safe)
   (:args (number :scs (any-reg)))
   (:info amount)
   (:arg-types tagged-num (:constant (integer * -1)))
@@ -536,9 +694,8 @@
     (inst asr temp number (min (- amount) 63))
     (inst and result temp (bic-mask fixnum-tag-mask))))
 
-(define-vop (fast-ash-c/unsigned=>unsigned)
+(define-vop (ash-c/unsigned=>unsigned)
   (:translate ash)
-  (:policy :fast-safe)
   (:args (number :scs (unsigned-reg)))
   (:info amount)
   (:arg-types unsigned-num (:constant integer))
@@ -553,9 +710,8 @@
           (t
            (inst mov result 0)))))
 
-(define-vop (fast-ash-c/signed=>signed)
+(define-vop (ash-c/signed=>signed)
   (:translate ash)
-  (:policy :fast-safe)
   (:args (number :scs (signed-reg)))
   (:info amount)
   (:arg-types signed-num (:constant integer))
@@ -567,50 +723,64 @@
            (if (plusp amount)
                (inst lsl result number amount)
                (inst asr result number (- amount))))
-          ((= amount 64)
+          ((> amount 0)
            (inst mov result 0))
           (t
            (inst asr result number 63)))))
 
-(define-vop (fast-ash/signed/unsigned)
+(define-vop (ash/signed/unsigned)
   (:note "inline ASH")
   (:args (number)
          (amount))
   (:results (result))
-  (:policy :fast-safe)
   (:temporary (:sc non-descriptor-reg) temp)
   (:arg-refs nil amount-ref)
   (:variant-vars variant)
+  (:related-args number)
   (:generator 5
     (let ((negative (csubtypep (tn-ref-type amount-ref)
                                (specifier-type `(integer * 0)))))
       (cond
         ((csubtypep (tn-ref-type amount-ref)
                     (specifier-type `(integer -63 63)))
-         (inst neg temp amount)
-         (unless negative
-           (inst lsl result number amount)
-           (inst tbz amount 63 done))
-         (ecase variant
-           (:signed (inst asr result number temp))
-           (:unsigned (inst lsr result number temp))))
+         (cond (negative
+                (inst neg temp amount)
+                (ecase variant
+                  (:signed (inst asr result number temp))
+                  (:unsigned (inst lsr result number temp))))
+               (t
+                (inst negs temp amount)
+                (ecase variant
+                  (:signed (inst asr temp number temp))
+                  (:unsigned (inst lsr temp number temp)))
+                (inst lsl result number amount)
+                (inst csel result result temp :mi))))
         ((not negative)
-         (inst cmp amount 0)
-         (inst csneg temp amount amount :ge)
-         (inst cmp temp n-word-bits)
-         ;; Only the first 6 bits count for shifts.
-         ;; This sets all bits to 1 if AMOUNT is larger than 63,
-         ;; cutting the amount to 63.
-         (inst csinv temp temp zr-tn :lo)
-         (inst lsl result number temp)
-         (inst tbz amount 63 done)
-         (ecase variant
-           (:signed (inst asr result number temp))
-           (:unsigned
-            (unless (csubtypep (tn-ref-type amount-ref)
-                               (specifier-type `(integer -63 *)))
-              (inst csel result number zr-tn :lo))
-            (inst lsr result result temp))))
+         (let ((right-fits (csubtypep (tn-ref-type amount-ref)
+                                      (specifier-type `(integer -63 *))))
+               (left-fits (csubtypep (tn-ref-type amount-ref)
+                                     (specifier-type `(integer * 63)))))
+           (inst cmp amount 0)
+           (inst csneg temp amount amount :ge)
+           (inst cmp temp n-word-bits)
+           (cond (left-fits
+                  (inst lsl result number temp))
+                 (t
+                  (inst csel result number zr-tn :lo)
+                  (inst lsl result result temp)))
+           (inst tbz amount 63 done)
+           (ecase variant
+             (:signed
+              ;; Only the first 6 bits count for shifts.
+              ;; This sets all bits to 1 if AMOUNT is larger than 63,
+              ;; cutting the amount to 63.
+              (unless right-fits
+                (inst csinv temp temp zr-tn :lo))
+              (inst asr result number temp))
+             (:unsigned
+              (inst lsr result number temp)
+              (unless right-fits
+                (inst csel result result zr-tn :lo))))))
         (t
          (inst neg temp amount)
          (inst cmp temp n-word-bits)
@@ -619,8 +789,8 @@
             (inst csinv temp temp zr-tn :lo)
             (inst asr result number temp))
            (:unsigned
-            (inst csel result number zr-tn :lo)
-            (inst lsr result result temp))))))
+            (inst lsr result number temp)
+            (inst csel result result zr-tn :lo))))))
     done))
 
 (define-vop (ash-inverted/signed/unsigned)
@@ -628,10 +798,10 @@
   (:args (number)
          (amount))
   (:results (result))
-  (:policy :fast-safe)
   (:temporary (:sc non-descriptor-reg) temp)
   (:arg-refs nil amount-ref)
   (:variant-vars variant)
+  (:related-args number)
   (:generator 5
     (let ((positive (csubtypep (tn-ref-type amount-ref)
                                (specifier-type '(integer 0)))))
@@ -644,7 +814,7 @@
          (unless positive
            (inst tbz amount 63 done)
            (inst neg temp amount)
-           (inst lsl result number amount)))
+           (inst lsl result number temp)))
         (positive
          (inst cmp amount n-word-bits)
          (ecase variant
@@ -671,61 +841,16 @@
          (inst lsl result number temp))))
     done))
 
-(define-vop (fast-ash-modfx/signed/unsigned=>fixnum)
-  (:note "inline ASH")
-  (:translate ash-modfx)
-  (:args (number :scs (signed-reg unsigned-reg) :to :save)
-         (amount :scs (signed-reg) :to :save :target temp))
-  (:arg-types (:or signed-num unsigned-num) signed-num)
-  (:results (result :scs (any-reg)))
-  (:arg-refs nil amount-ref)
-  (:result-types tagged-num)
-  (:policy :fast-safe)
-  (:temporary (:sc non-descriptor-reg) temp temp-result)
-  (:generator 5
-    (inst subs temp amount zr-tn)
-    (inst b :ge LEFT)
-    (inst neg temp temp)
-    (cond ((csubtypep (tn-ref-type amount-ref)
-                      (specifier-type `(integer -63 *)))
-           (sc-case number
-             (signed-reg (inst asr temp-result number temp))
-             (unsigned-reg (inst lsr temp-result number temp))))
-          (t
-           (inst cmp temp n-word-bits)
-           (sc-case number
-             (signed-reg
-              ;; Only the first 6 bits count for shifts.
-              ;; This sets all bits to 1 if AMOUNT is larger than 63,
-              ;; cutting the amount to 63.
-              (inst csinv temp temp zr-tn :lo)
-              (inst asr temp-result number temp))
-             (unsigned-reg
-              (inst csel temp-result number zr-tn :lo)
-              (inst lsr temp-result temp-result temp)))))
-
-    (inst b END)
-    LEFT
-    (cond ((csubtypep (tn-ref-type amount-ref)
-                      (specifier-type `(integer * 63)))
-           (inst lsl temp-result number temp))
-          (t
-           (inst cmp temp n-word-bits)
-           (inst csel temp-result number zr-tn :lo)
-           (inst lsl temp-result temp-result temp)))
-    END
-    (inst lsl result temp-result n-fixnum-tag-bits)))
-
-(define-vop (fast-ash/signed=>signed fast-ash/signed/unsigned)
+(define-vop (ash/signed=>signed ash/signed/unsigned)
   (:args (number :scs (signed-reg) :to :save)
-         (amount :scs (signed-reg) :to :save :target temp))
+         (amount :scs (signed-reg) :to :save))
   (:arg-types signed-num signed-num)
   (:results (result :scs (signed-reg)))
   (:result-types signed-num)
   (:translate ash)
   (:variant :signed))
 
-(define-vop (fast-ash/unsigned=>unsigned fast-ash/signed/unsigned)
+(define-vop (ash/unsigned=>unsigned ash/signed/unsigned)
   (:args (number :scs (unsigned-reg) :to :save)
          (amount :scs (signed-reg) :to :save))
   (:arg-types unsigned-num signed-num)
@@ -765,7 +890,7 @@
                   (:arg-refs nil amount-ref)
                   (:results (result :scs (,result-type)))
                   (:result-types ,type)
-                  (:policy :fast-safe)
+                  (:related-args number)
                   (:generator ,cost
                     (cond ((and cut
                                 (not (csubtypep (tn-ref-type amount-ref)
@@ -787,56 +912,65 @@
                   (:arg-types ,type (:constant unsigned-byte))
                   (:results (result :scs (,result-type)))
                   (:result-types ,type)
-                  (:policy :fast-safe)
                   (:generator ,(1- cost)
                     (if (< amount 64)
                         (inst lsl result number amount)
                         (inst mov result 0)))))))
   ;; FIXME: There's the opportunity for a sneaky optimization here, I
-  ;; think: a FAST-ASH-LEFT-C/FIXNUM=>SIGNED vop.  -- CSR, 2003-09-03
-  (def fast-ash-left/fixnum=>fixnum fast-ash-left-c/fixnum=>fixnum any-reg tagged-num any-reg 2)
-  (def fast-ash-left/signed=>signed fast-ash-left-c/signed=>signed signed-reg signed-num signed-reg 3)
-  (def fast-ash-left/unsigned=>unsigned fast-ash-left-c/unsigned=>unsigned unsigned-reg unsigned-num unsigned-reg 3))
+  ;; think: a ash-LEFT-C/FIXNUM=>SIGNED vop.  -- CSR, 2003-09-03
+  (def ash-left/fixnum=>fixnum ash-left-c/fixnum=>fixnum any-reg tagged-num any-reg 2)
+  (def ash-left/signed=>signed ash-left-c/signed=>signed signed-reg signed-num signed-reg 3)
+  (def ash-left/unsigned=>unsigned ash-left-c/unsigned=>unsigned unsigned-reg unsigned-num unsigned-reg 3))
 
-(define-vop (fast-ash-left-modfx/fixnum=>fixnum
-             fast-ash-left/fixnum=>fixnum)
+(define-vop (ash-left-modfx/fixnum=>fixnum
+             ash-left/fixnum=>fixnum)
   (:variant t)
   (:translate ash-left-modfx))
 
-(define-vop (fast-ash-left-modfx-c/fixnum=>fixnum
-             fast-ash-left-c/fixnum=>fixnum)
+(define-vop (ash-left-modfx-c/fixnum=>fixnum
+             ash-left-c/fixnum=>fixnum)
   (:translate ash-left-modfx))
 
-(define-vop (fast-ash-left-mod64-c/fixnum=>fixnum
-             fast-ash-left-c/fixnum=>fixnum)
+(define-vop (ash-left-mod64-c/fixnum=>fixnum
+             ash-left-c/fixnum=>fixnum)
   (:translate ash-left-mod64))
 
-(define-vop (fast-ash-left-mod64/fixnum=>fixnum
-             fast-ash-left/fixnum=>fixnum)
+(define-vop (ash-left-mod64/fixnum=>fixnum
+             ash-left/fixnum=>fixnum)
   (:variant t)
   (:translate ash-left-mod64))
 
-(define-vop (fast-ash-left-mod64/unsigned=>unsigned
-             fast-ash-left/unsigned=>unsigned)
+(define-vop (ash-left-mod64/unsigned=>unsigned
+             ash-left/unsigned=>unsigned)
   (:variant t)
   (:translate ash-left-mod64))
 
-(define-vop (fast-ash-left-mod64-c/unsigned=>unsigned
-             fast-ash-left-c/unsigned=>unsigned)
+(define-vop (ash-left-mod64-c/unsigned=>unsigned
+             ash-left-c/unsigned=>unsigned)
   (:translate ash-left-mod64))
 
-(define-vop (fast-ash-modfx/signed=>signed
-             fast-ash/signed=>signed)
+(define-vop (ash-modfx/signed=>signed
+             ash/signed=>signed)
   (:translate ash-modfx))
 
-(define-vop (fast-ash-mod64/signed=>unsigned
-             fast-ash/signed=>signed)
+(define-vop (ash-modfx/unsigned=>signed ash/signed/unsigned)
+  (:args (number :scs (unsigned-reg) :to :save)
+         (amount :scs (signed-reg) :to :save))
+  (:arg-types unsigned-num signed-num)
+  (:results (result :scs (signed-reg)))
+  (:result-types signed-num)
+  (:translate ash-modfx)
+  (:variant :unsigned)
+  (:variant-cost 6))
+
+(define-vop (ash-mod64/signed=>unsigned
+             ash/signed=>signed)
   (:results (result :scs (unsigned-reg)))
   (:result-types unsigned-num)
   (:translate ash-mod64))
 
-(define-vop (fast-ash-mod64/unsigned=>unsigned
-             fast-ash/unsigned=>unsigned)
+(define-vop (ash-mod64/unsigned=>unsigned
+             ash/unsigned=>unsigned)
   (:translate ash-mod64))
 
 ;;; Only the lower 6 bits of the shift amount are significant.
@@ -844,7 +978,6 @@
              `(define-vop ()
                 (:translate ,translate)
                 (:note ,(string translate))
-                (:policy :fast-safe)
                 (:args (num :scs (unsigned-reg))
                        (amount :scs (signed-reg)))
                 (:arg-types unsigned-num tagged-num)
@@ -855,38 +988,57 @@
   (define shift-towards-start lsr)
   (define shift-towards-end   lsl))
 
-(define-vop (signed-byte-64-len)
-  (:translate integer-length)
-  (:note "inline (signed-byte 64) integer-length")
-  (:policy :fast-safe)
-  (:args (arg :scs (signed-reg) :target temp))
-  (:arg-types signed-num)
-  (:results (res :scs (any-reg)))
-  (:result-types positive-fixnum)
-  (:temporary (:scs (non-descriptor-reg) :from (:argument 0)) temp)
-  (:generator 5
-    (inst cls temp arg)
-    (inst mov res (fixnumize 63))
-    (inst sub res res (lsl temp n-fixnum-tag-bits))))
+(defknown (cls clz) (integer)
+    (integer 0 #.sb-vm:n-word-bits)
+    (movable foldable flushable))
 
-(define-vop (unsigned-byte-64-len)
-  (:translate integer-length)
-  (:note "inline (unsigned-byte 64) integer-length")
-  (:policy :fast-safe)
-  (:args (arg :scs (unsigned-reg) :target temp))
-  (:arg-types unsigned-num)
-  (:results (res :scs (any-reg)))
+(defun clz (integer) (- 64 (integer-length integer)))
+(defun cls (integer) (- 63 (integer-length integer)))
+
+;;; Implement via transforms and cls/clz, so that the addition has a
+;;; chance to get associated with some surrounding arithmetic.
+(deftransform integer-length ((integer) (signed-word) * :node node :priority :last)
+  (sb-c::delay-ir1-transform node :ir1-phases)
+  `(- 63 (cls integer)))
+(deftransform integer-length ((integer) (word) fixnum :node node :priority :last)
+  (sb-c::delay-ir1-transform node :ir1-phases)
+  `(- 64 (clz integer)))
+
+(sb-c::def-combination-match-alias integer-length (x)
+  `((- 64 (clz ,x))
+    (- 63 (cls ,x))))
+
+(define-vop ()
+  (:translate cls)
+  (:args (arg :scs (unsigned-reg signed-reg)))
+  (:arg-types (:or signed-num unsigned-num))
+  (:results (res :scs (unsigned-reg)))
   (:result-types positive-fixnum)
-  (:temporary (:scs (non-descriptor-reg) :from (:argument 0)) temp)
+  (:generator 1
+    (inst cls res arg)))
+
+(define-vop ()
+  (:translate clz)
+  (:args (arg :scs (unsigned-reg signed-reg)))
+  (:arg-types (:or signed-num unsigned-num))
+  (:results (res :scs (unsigned-reg)))
+  (:result-types positive-fixnum)
+  (:generator 1
+    (inst clz res arg)))
+
+(define-vop ()
+  (:translate count-trailing-zeros)
+  (:args (arg :scs (signed-reg unsigned-reg)))
+  (:arg-types (:or signed-num unsigned-num))
+  (:results (res :scs (unsigned-reg)))
+  (:result-types unsigned-num)
   (:generator 5
-    (inst clz temp arg)
-    (inst mov res (fixnumize 64))
-    (inst sub res res (lsl temp n-fixnum-tag-bits))))
+    (inst rbit res arg)
+    (inst clz res res)))
 
 (define-vop (unsigned-byte-64-count)
   (:translate logcount)
   (:note "inline (unsigned-byte 64) logcount")
-  (:policy :fast-safe)
   (:args (arg :scs (unsigned-reg any-reg)))
   (:arg-types (:or unsigned-num positive-fixnum))
   (:results (res :scs (unsigned-reg)))
@@ -906,7 +1058,7 @@
       (setf arg res))
     (inst fmov v arg)
     (inst cnt v v :8b)
-    ;; GCC uses (inst addv v :b v :8b)
+    ;; GCC uses (inst addv v v :8b)
     ;; but clang uses:
     (inst uaddlv v :h v :8b)
     (inst fmov res v)))
@@ -939,7 +1091,6 @@
   (:info size posn)
   (:results (res :scs (unsigned-reg)))
   (:result-types unsigned-num)
-  (:policy :fast-safe)
   (:generator 2
     (cond ((<= (+ posn size) n-fixnum-bits)
            (inst ubfm res x (1+ posn) (+ posn size)))
@@ -958,7 +1109,6 @@
   (:info size posn)
   (:results (res :scs (unsigned-reg)))
   (:result-types unsigned-num)
-  (:policy :fast-safe)
   (:generator 3
     (if (and (>= (+ posn size) n-word-bits)
              (= size 1))
@@ -974,11 +1124,44 @@
                                                    (constant-arg (mod #.n-word-bits))
                                                    signed-word) *)) *
                     :vop t)
-  (not (and (constant-lvar-p new)
-            (let* ((size (lvar-value size))
-                   (new (ldb (byte size 0) (lvar-value new))))
-              (or (zerop new)
-                  (= (logcount new) size))))))
+  (not (or (and (constant-lvar-p new)
+                (let* ((size (lvar-value size))
+                       (new (ldb (byte size 0) (lvar-value new))))
+                  (or (zerop new)
+                      (= (logcount new) size))))
+           (and (constant-lvar-p integer)
+                (zerop (lvar-value integer))))))
+
+(define-vop (dpb-c/orr/any-reg)
+  (:args (new :scs (unsigned-reg signed-reg any-reg))
+         (integer :scs (any-reg)))
+  (:arg-types (:or unsigned-num signed-num tagged-num)
+              (:constant integer)
+              tagged-num)
+  (:info posn)
+  (:results (res :scs (any-reg)))
+  (:result-types (:or tagged-num))
+  (:generator 1
+    (inst orr res integer (lsl new (+ posn
+                                     (if (sc-is new any-reg)
+                                         (- n-fixnum-tag-bits)
+                                         0)
+                                     n-fixnum-tag-bits)))))
+
+(define-vop (dpb-c/orr/signed-reg)
+  (:args (new :scs (unsigned-reg signed-reg any-reg))
+         (integer :scs (unsigned-reg signed-reg)))
+  (:arg-types (:or unsigned-num signed-num tagged-num)
+              (:constant integer)
+              (:or unsigned-num signed-num))
+  (:info posn)
+  (:results (res :scs (unsigned-reg signed-reg)))
+  (:result-types (:or unsigned-num signed-num))
+  (:generator 1
+    (inst orr res integer (lsl new (+ posn
+                                     (if (sc-is new any-reg)
+                                         (- n-fixnum-tag-bits)
+                                         0))))))
 
 (define-vop (dpb-c/fixnum)
   (:translate %dpb)
@@ -990,51 +1173,32 @@
   (:info size posn)
   (:results (res :scs (any-reg)))
   (:result-types tagged-num)
-  (:policy :fast-safe)
+  (:related-args y)
   (:generator 2
     (move res y)
-    (inst bfm res x (- (1- n-word-bits) posn) (1- (if (> (+ size posn)
-                                                         n-word-bits)
+    (inst bfm res x (- (1- n-word-bits) posn) (1- (if (>= (+ size posn)
+                                                          n-word-bits)
                                                       (- (1- n-word-bits) posn)
                                                       size)))))
 
-(define-vop (dpb-c/signed)
+(define-vop (dpb-c/signed-unsigned)
   (:translate %dpb)
-  (:args (x :scs (signed-reg) :to :save)
-         (y :scs (signed-reg) :target res))
-  (:arg-types signed-num
+  (:args (x :scs (unsigned-reg signed-reg) :to :save)
+         (y :scs (unsigned-reg signed-reg) :target res))
+  (:arg-types (:or unsigned-num signed-num)
               (:constant integer) (:constant integer)
-              signed-num)
+              (:or unsigned-num signed-num))
+  (:arg-refs x-ref y-ref)
   (:info size posn)
-  (:results (res :scs (signed-reg)))
-  (:result-types signed-num)
-  (:policy :fast-safe)
+  (:results (res :scs (unsigned-reg signed-reg)))
+  (:result-types (:or unsigned-num signed-num))
+  (:related-args y)
   (:generator 3
     (move res y)
     (inst bfm res x (if (= posn 0)
                         0
-                        (- n-word-bits posn)) (1- (if (> (+ size posn)
-                                                         n-word-bits)
-                                                      (- n-word-bits posn)
-                                                      size)))))
-
-(define-vop (dpb-c/unsigned)
-  (:translate %dpb)
-  (:args (x :scs (unsigned-reg) :to :save)
-         (y :scs (unsigned-reg) :target res))
-  (:arg-types unsigned-num
-              (:constant integer) (:constant integer)
-              unsigned-num)
-  (:info size posn)
-  (:results (res :scs (unsigned-reg)))
-  (:result-types unsigned-num)
-  (:policy :fast-safe)
-  (:generator 3
-    (move res y)
-    (inst bfm res x (if (= posn 0)
-                        0
-                        (- n-word-bits posn)) (1- (if (> (+ size posn)
-                                                         n-word-bits)
+                        (- n-word-bits posn)) (1- (if (>= (+ size posn)
+                                                          n-word-bits)
                                                       (- n-word-bits posn)
                                                       size)))))
 
@@ -1046,14 +1210,13 @@
   (:arg-types unsigned-num)
   (:results (res :scs (unsigned-reg)))
   (:result-types unsigned-num)
-  (:policy :fast-safe)
   (:generator 1
     (inst mvn res x)))
 
-(defmacro define-mod-binop ((name prototype) function)
+(defmacro define-mod-binop ((name prototype) function &optional y-scs)
   `(define-vop (,name ,prototype)
      (:args (x :scs (unsigned-reg signed-reg))
-            (y :scs (unsigned-reg signed-reg)))
+            (y :scs (unsigned-reg signed-reg ,@y-scs)))
      (:arg-types untagged-num untagged-num)
      (:results (r :scs (unsigned-reg signed-reg) :from (:argument 0)))
      (:result-types unsigned-num)
@@ -1068,36 +1231,35 @@
      (:result-types unsigned-num)
      (:translate ,function)))
 
-(macrolet ((def (name -c-p)
-             (let ((fun64   (symbolicate name "-MOD64"))
-                   (funfx   (symbolicate name "-MODFX"))
-                   (vopu    (symbolicate "FAST-" name "/UNSIGNED=>UNSIGNED"))
-                   (vopcu   (symbolicate "FAST-" name "-C/UNSIGNED=>UNSIGNED"))
-                   (vopf    (symbolicate "FAST-" name "/FIXNUM=>FIXNUM"))
-                   (vopcf   (symbolicate "FAST-" name "-C/FIXNUM=>FIXNUM"))
-                   (vop64u  (symbolicate "FAST-" name "-MOD64/WORD=>UNSIGNED"))
-                   (vop64f  (symbolicate "FAST-" name "-MOD64/FIXNUM=>FIXNUM"))
-                   (vop64cu (symbolicate "FAST-" name "-MOD64-C/WORD=>UNSIGNED"))
-                   (vopfxf  (symbolicate "FAST-" name "-MODFX/FIXNUM=>FIXNUM"))
-                   (vopfxcf (symbolicate "FAST-" name "-MODFX-C/FIXNUM=>FIXNUM")))
-               `(progn
-                  (define-modular-fun ,fun64 (x y) ,name :untagged nil 64)
-                  (define-modular-fun ,funfx (x y) ,name :tagged t ,n-fixnum-bits)
-                  (define-mod-binop (,vop64u ,vopu) ,fun64)
-                  (define-vop (,vop64f ,vopf) (:translate ,fun64))
-                  (define-vop (,vopfxf ,vopf) (:translate ,funfx))
-                  ,@(when -c-p
-                      `((define-mod-binop-c (,vop64cu ,vopcu) ,fun64)
-                        (define-vop (,vopfxcf ,vopcf) (:translate ,funfx))))))))
+(macrolet ((def (name -c-p &optional y-scs)
+               (let ((fun64   (symbolicate name "-MOD64"))
+                     (funfx   (symbolicate name "-MODFX"))
+                     (vopu    (symbolicate name "/UNSIGNED=>UNSIGNED"))
+                     (vopcu   (symbolicate name "-C/UNSIGNED=>UNSIGNED"))
+                     (vopf    (symbolicate name "/FIXNUM=>FIXNUM"))
+                     (vopcf   (symbolicate name "-C/FIXNUM=>FIXNUM"))
+                     (vop64u  (symbolicate name "-MOD64/WORD=>UNSIGNED"))
+                     (vop64f  (symbolicate name "-MOD64/FIXNUM=>FIXNUM"))
+                     (vop64cu (symbolicate name "-MOD64-C/WORD=>UNSIGNED"))
+                     (vopfxf  (symbolicate name "-MODFX/FIXNUM=>FIXNUM"))
+                     (vopfxcf (symbolicate name "-MODFX-C/FIXNUM=>FIXNUM")))
+                 `(progn
+                    (define-modular-fun ,fun64 (x y) ,name :untagged nil 64)
+                    (define-modular-fun ,funfx (x y) ,name :tagged t ,n-fixnum-bits)
+                    (define-mod-binop (,vop64u ,vopu) ,fun64 ,y-scs)
+                    (define-vop (,vop64f ,vopf) (:translate ,fun64))
+                    (define-vop (,vopfxf ,vopf) (:translate ,funfx))
+                    ,@(when -c-p
+                        `((define-mod-binop-c (,vop64cu ,vopcu) ,fun64)
+                          (define-vop (,vopfxcf ,vopcf) (:translate ,funfx))))))))
   (def + t)
   (def - t)
-  (def * nil))
+  (def * nil (immediate)))
 
 ;;;; Binary conditional VOPs:
 
-(define-vop (fast-conditional)
-  (:conditional :eq)
-  (:policy :fast-safe))
+(define-vop (conditional)
+  (:conditional :eq))
 
 (defun fixnum-abs-add-sub-immediate-p (n)
   (fixnum-add-sub-immediate-p (abs n)))
@@ -1120,86 +1282,111 @@
        (or (add-sub-immediate-p (abs n))
            (add-sub-immediate-p (ldb (byte n-word-bits 0) (- n))))))
 
-(define-vop (fast-conditional/fixnum fast-conditional)
+(define-vop (conditional/fixnum conditional)
   (:args (x :scs (any-reg))
          (y :scs (any-reg)))
   (:arg-types tagged-num tagged-num)
   (:note "inline fixnum comparison"))
 
-(define-vop (fast-conditional/signed fast-conditional)
+(define-vop (conditional/signed conditional)
   (:args (x :scs (signed-reg))
          (y :scs (signed-reg)))
   (:arg-types signed-num signed-num)
   (:note "inline (signed-byte 64) comparison"))
 
-(define-vop (fast-conditional/unsigned fast-conditional)
+(define-vop (conditional/unsigned conditional)
   (:args (x :scs (unsigned-reg))
          (y :scs (unsigned-reg)))
   (:arg-types unsigned-num unsigned-num)
   (:note "inline (unsigned-byte 64) comparison"))
-
-(defmacro define-conditional-vop (tran signed unsigned &optional addend addend-signed addend-unsigned)
+(defmacro define-cmp-vop (tran fixnum signed unsigned &optional addend addend-signed addend-unsigned)
   `(progn
      ,@(loop for (suffix cost signed-p) in
-             '((/fixnum 4 t)
-               (/signed 6 t)
-               (/unsigned 6 nil))
+             (append
+              (and fixnum
+                   '((/fixnum 4 t)))
+              '((/signed 6 t)
+                (/unsigned 6 nil)))
              collect
-             `(define-vop (,(intern (format nil "~:@(FAST-IF-~A~A~)" tran suffix))
-                           ,(intern (format nil "~:@(FAST-CONDITIONAL~A~)" suffix)))
+             `(define-vop (,(intern (format nil "~:@(IF-~A~A~)" tran suffix))
+                           ,(intern (format nil "~:@(CONDITIONAL~A~)" suffix)))
                 (:translate ,tran)
                 (:conditional ,(if signed-p signed unsigned))
                 (:generator ,cost
                   (inst cmp x y))))
 
-     (define-vop (,(symbolicate "FAST-IF-" tran "-INTEGER/C") )
+     (define-vop (,(symbolicate "IF-" tran "-INTEGER/C") )
        (:translate ,tran)
        (:args (x :scs (any-reg signed-reg unsigned-reg)))
        (:arg-types (:or tagged-num signed-num unsigned-num)
                    (:constant (or signed-word word)))
+       (:arg-refs x-ref)
        (:info y)
        (:vop-var vop)
-       (:policy :fast-safe)
        (:conditional ,signed)
        (:generator 2
-         ,(unless (eq signed unsigned)
-            `(flet ((try (y)
-                      (let ((y (if (sc-is x any-reg)
-                                   (fixnumize y)
-                                   y)))
-                        (flet ((try (constant)
-                                 (add-sub-immediate-p constant)))
-                          (or (try y)
-                              (try (ldb (byte 64 0) (- y))))))))
-               (change-vop-flags
-                vop
-                (cond ((or (zerop (+ y ,addend))
-                           (and (not (try y))
-                                (try (+ y ,addend))))
-                       (setf y (+ y ,addend))
-                       (if (sc-is x unsigned-reg)
-                           '(,addend-unsigned)
-                           '(,addend-signed)))
-                      (t
-                       (if (sc-is x unsigned-reg)
-                           '(,unsigned)
-                           '(,signed)))))))
-         (let ((y (if (sc-is x any-reg)
-                      (fixnumize y)
-                      y)))
-           (flet ((try (constant negate)
-                    (when (add-sub-immediate-p constant)
-                      (if negate
-                          (inst cmn x constant)
-                          (inst cmp x constant))
-                      t)))
-             (or (try y nil)
-                 (try (ldb (byte 64 0) (- y)) t)
-                 (inst cmp x (load-immediate-word tmp-tn y)))))))))
+         (cond
+           ,@(when (member tran '(< >))
+               `(((let ((tagged-y (if (sc-is x any-reg)
+                                      (fixnumize y)
+                                      y)))
+                    (and (plusp tagged-y)
+                         (or (sc-is x unsigned-reg)
+                             (csubtypep (tn-ref-type x-ref)
+                                        (specifier-type 'unsigned-byte)))
+                         (not (add-sub-immediate-p tagged-y))
+                         ,(ecase tran
+                            ;; Check if the high bits are clear
+                            (<
+                             `(when (= (logcount y) 1)
+                                (inst tst x (logandc1 (1- tagged-y) most-positive-word))
+                                (change-vop-flags vop '(:eq))
+                                t))
+                            (>
+                             `(when (= (logcount (1+ y)) 1)
+                                (inst tst x (logandc1 tagged-y most-positive-word))
+                                (change-vop-flags vop '(:ne))
+                                t))))))))
+           (t
+            ,(unless (eq tran 'eql)
+               `(flet ((try (y)
+                         (let ((y (if (sc-is x any-reg)
+                                      (fixnumize y)
+                                      y)))
+                           (flet ((try (constant)
+                                    (add-sub-immediate-p constant)))
+                             (or (try y)
+                                 (try (ldb (byte 64 0) (- y))))))))
+                  (change-vop-flags
+                   vop
+                   (cond ((or (zerop (+ y ,addend))
+                              (and (not (try y))
+                                   (try (+ y ,addend))))
+                          (setf y (+ y ,addend))
+                          (if (sc-is x unsigned-reg)
+                              '(,addend-unsigned)
+                              '(,addend-signed)))
+                         (t
+                          (if (sc-is x unsigned-reg)
+                              '(,unsigned)
+                              '(,signed)))))))
 
-(define-conditional-vop < :lt :lo -1 :le :ls)
-(define-conditional-vop > :gt :hi 1 :ge :hs)
-(define-conditional-vop eql :eq :eq)
+            (let ((y (if (sc-is x any-reg)
+                         (fixnumize y)
+                         y)))
+              (flet ((try (constant negate)
+                       (when (add-sub-immediate-p constant)
+                         (if negate
+                             (inst cmn x constant)
+                             (inst cmp x constant))
+                         t)))
+                (or (try y nil)
+                    (try (ldb (byte 64 0) (- y)) t)
+                    (inst cmp x (load-immediate-word tmp-tn y)))))))))))
+
+(define-cmp-vop < t :lt :lo -1 :le :ls)
+(define-cmp-vop > t :gt :hi 1 :ge :hs)
+(define-cmp-vop eql nil :eq :eq)
 
 (define-vop (<-unsigned-signed)
   (:translate <)
@@ -1207,7 +1394,6 @@
          (signed :scs (signed-reg)))
   (:arg-types unsigned-num signed-num)
   (:conditional :lo)
-  (:policy :fast-safe)
   (:generator 7
     (inst cmp signed 0)
     (inst ccmp unsigned signed :ge #b0010)))
@@ -1222,7 +1408,6 @@
          (unsigned :scs (unsigned-reg)))
   (:arg-types signed-num unsigned-num)
   (:conditional :lo)
-  (:policy :fast-safe)
   (:generator 7
     (inst cmp signed 0)
     (inst ccmp signed unsigned :ge #b0000)))
@@ -1237,7 +1422,6 @@
          (signed :scs (signed-reg)))
   (:arg-types unsigned-num signed-num)
   (:conditional :eq)
-  (:policy :fast-safe)
   (:generator 7
     (inst cmp signed 0)
     (inst ccmp unsigned signed :ge #b0000)))
@@ -1255,30 +1439,18 @@
   (:variant-cost 6)
   (:translate eq))
 
-(define-vop (generic-eql/fixnum fast-if-eql/fixnum)
-  (:args (x :scs (any-reg descriptor-reg))
-         (y :scs (any-reg)))
-  (:arg-types * tagged-num)
-  (:variant-cost 7))
-
-(define-vop (generic-eql-c/fixnum fast-if-eql-integer/c)
-  (:args (x :scs (any-reg descriptor-reg)))
-  (:arg-types * (:constant (satisfies fixnum-add-sub-immediate-p)))
-  (:variant-cost 6))
-
 (deftransform logtest ((x y) (:or ((signed-word signed-word) *)
                                   ((word word) *)
                                   ((signed-word word) *)
                                   ((word signed-word) *)) * :vop t)
   t)
 
-(define-vop (fast-logtest)
+(define-vop (logtest)
   (:translate logtest)
   (:args (x :scs (signed-reg unsigned-reg any-reg))
          (y :scs (signed-reg unsigned-reg any-reg)))
   (:arg-types (:or signed-num unsigned-num tagged-num)
               (:or signed-num unsigned-num tagged-num))
-  (:policy :fast-safe)
   (:conditional :ne)
   (:generator 3
     (cond ((and (sc-is x any-reg)
@@ -1290,13 +1462,12 @@
           (t
            (inst tst x y)))))
 
-(define-vop (fast-logtest-c)
+(define-vop (logtest-c)
   (:translate logtest)
   (:args (x :scs (any-reg signed-reg unsigned-reg)))
   (:arg-types (:or tagged-num signed-num unsigned-num)
               (:constant (or signed-word word)))
   (:info y)
-  (:policy :fast-safe)
   (:conditional :ne)
   (:generator 2
     (block nil
@@ -1327,6 +1498,8 @@
 
 (define-source-transform lognand (x y)
   `(lognot (logand ,x ,y)))
+(define-source-transform lognor (x y)
+  `(lognot (logior ,x ,y)))
 
 (deftransform logbitp ((x y) (:or (((constant-arg (mod #.n-word-bits)) signed-word) *)
                                   (((constant-arg (mod #.n-word-bits)) word) *)) * :vop t)
@@ -1334,7 +1507,6 @@
 
 (define-vop ()
   (:translate logbitp)
-  (:policy :fast-safe)
   (:args (x :scs (any-reg signed-reg unsigned-reg)))
   (:info y)
   (:arg-types (:constant (mod #.n-word-bits)) (:or tagged-num signed-num unsigned-num))
@@ -1348,14 +1520,12 @@
 ;; Specialised mask-signed-field VOPs.
 (define-vop (mask-signed-field-word/c)
   (:translate sb-c::mask-signed-field)
-  (:policy :fast-safe)
   (:args (x :scs (signed-reg unsigned-reg)))
-  (:arg-types (:constant (integer 0 64)) untagged-num)
+  (:arg-types (:constant (integer 1 64)) untagged-num)
   (:results (r :scs (signed-reg)))
   (:result-types signed-num)
   (:info width)
   (:generator 3
-    (aver (/= width 0))
     (cond ((= width 64)
            (move r x))
           (t
@@ -1363,71 +1533,184 @@
 
 (define-vop (mask-signed-field-bignum/c)
   (:translate sb-c::mask-signed-field)
-  (:policy :fast-safe)
   (:args (x :scs (descriptor-reg)))
-  (:arg-types (:constant (integer 0 64)) bignum)
+  (:arg-types (:constant (integer 1 64)) bignum)
   (:results (r :scs (signed-reg)))
   (:result-types signed-num)
   (:info width)
   (:generator 4
-    (aver (/= width 0))
     (loadw r x bignum-digits-offset other-pointer-lowtag)
     (inst sbfm r r 0 (1- width))))
 
 (define-vop (mask-signed-field-fixnum)
   (:translate sb-c::mask-signed-field)
-  (:policy :fast-safe)
   (:args (x :scs (descriptor-reg) :target r))
+  (:arg-refs x-ref)
   (:arg-types (:constant (eql #.n-fixnum-bits)) t)
   (:results (r :scs (any-reg)))
   (:result-types fixnum)
   (:info width)
   (:ignore width)
+  (:check-type t)
+  (:save-p :compute-only)
+  (:vop-var vop)
   (:generator 5
-    (move r x)
-    (inst tbz r 0 DONE)
-    (loadw tmp-tn r bignum-digits-offset other-pointer-lowtag)
-    (inst lsl r tmp-tn (- n-word-bits n-fixnum-bits))
+    (let* ((integerp (csubtypep (tn-ref-type x-ref)
+                                (specifier-type 'integer)))
+           (error (unless integerp
+                    (generate-error-code vop 'object-not-integer-error x))))
+      (move r x)
+      (inst tbz r 0 DONE)
+      (unless integerp
+        (%test-headers r tmp-tn error t nil '(#.bignum-widetag)
+                       :value-tn-ref x-ref
+                       :immediate-tested '(fixnum)))
+      (loadw tmp-tn r bignum-digits-offset other-pointer-lowtag)
+      (inst lsl r tmp-tn (- n-word-bits n-fixnum-bits)))
     DONE))
+
+(define-vop (mask-signed-field-integer)
+  (:translate sb-c::mask-signed-field)
+  (:args (x :scs (descriptor-reg)))
+  (:arg-refs x-ref)
+  (:arg-types (:constant (integer 1 64)) t)
+  (:results (r :scs (signed-reg)))
+  (:result-types signed-num)
+  (:info width)
+  (:check-type t)
+  (:vop-var vop)
+  (:save-p :compute-only)
+  (:generator 63
+    (inst asr r x n-fixnum-tag-bits)
+    (inst tbz x 0 do)
+    (let* ((integerp (csubtypep (tn-ref-type x-ref)
+                                (specifier-type 'integer)))
+           (error (unless integerp
+                    (generate-error-code vop 'object-not-integer-error x))))
+      (unless integerp
+        (%test-headers x tmp-tn error t nil '(#.bignum-widetag)
+                       :value-tn-ref x-ref
+                       :immediate-tested '(fixnum)))
+      (loadw r x bignum-digits-offset other-pointer-lowtag))
+    DO
+    (cond ((= width 64))
+          (t
+           (inst sbfm r r 0 (1- width))))))
 
 (define-vop (logand-word-mask)
   (:translate logand)
-  (:policy :fast-safe)
   (:args (x :scs (descriptor-reg)))
-  (:arg-types t (:constant (member #.most-positive-word
-                                   #.(ash most-positive-word -1))))
+  (:arg-refs x-ref)
+  (:arg-types t (:constant word))
   (:results (r :scs (unsigned-reg)))
   (:info mask)
   (:result-types unsigned-num)
+  (:check-type t)
+  (:vop-var vop)
+  (:save-p :compute-only)
   (:generator 10
-    (inst tbnz x 0 BIGNUM)
-    (if (= mask most-positive-word)
-        (inst asr r x n-fixnum-tag-bits)
-        (inst lsr r x n-fixnum-tag-bits))
-    (inst b DONE)
-    BIGNUM
+    (when (types-equal-or-intersect  (tn-ref-type x-ref)
+                                     (specifier-type 'fixnum))
+      (inst asr r x n-fixnum-tag-bits)
+      (inst tbz x 0 AND))
+    (let* ((integerp (csubtypep (tn-ref-type x-ref)
+                                (specifier-type 'integer)))
+           (error (unless integerp
+                    (generate-error-code vop 'object-not-integer-error x))))
+      (unless integerp
+        (%test-headers x tmp-tn error t nil '(#.bignum-widetag)
+                       :value-tn-ref x-ref
+                       :immediate-tested '(fixnum))))
     (loadw r x bignum-digits-offset other-pointer-lowtag)
-    (unless (= mask most-positive-word)
-      (inst ubfm r r 0 (- n-word-bits 2)))
+    AND
+    (cond ((= mask most-positive-word))
+          ((encode-logical-immediate mask)
+           (inst and r r mask))
+          (t
+           (inst and r r (load-immediate-word tmp-tn mask))))
     DONE))
+
+(define-vop (logand-word-mask/integer-unsigned)
+  (:translate logand)
+  (:args (x :scs (descriptor-reg))
+         (mask :scs (unsigned-reg) :to :save))
+  (:arg-refs x-ref)
+  (:arg-types t unsigned-num)
+  (:results (r :scs (unsigned-reg)))
+  (:result-types unsigned-num)
+  (:check-type t)
+  (:vop-var vop)
+  (:save-p :compute-only)
+  (:generator 10
+    (when (types-equal-or-intersect  (tn-ref-type x-ref)
+                                     (specifier-type 'fixnum))
+      (inst asr r x n-fixnum-tag-bits)
+      (inst tbz x 0 AND))
+    (let* ((integerp (csubtypep (tn-ref-type x-ref)
+                                (specifier-type 'integer)))
+           (error (unless integerp
+                    (generate-error-code vop 'object-not-integer-error x))))
+      (unless integerp
+        (%test-headers x tmp-tn error t nil '(#.bignum-widetag)
+                       :value-tn-ref x-ref
+                       :immediate-tested '(fixnum))))
+    (loadw r x bignum-digits-offset other-pointer-lowtag)
+    AND
+    (unless (eql mask most-positive-word)
+      (inst and r r mask))
+    DONE))
+
+(define-vop (logand-word-mask/integer-unsigned-c logand-word-mask/integer-unsigned)
+  (:args (x :scs (descriptor-reg)))
+  (:info mask)
+  (:arg-refs x-ref)
+  (:arg-types t (:constant (satisfies logical-immediate-or-word-mask))))
+
+(define-vop (logand-word-mask/unsigned-integer logand-word-mask/integer-unsigned)
+  (:args (mask :scs (unsigned-reg) :to :save)
+         (x :scs (descriptor-reg)))
+  (:arg-refs nil x-ref)
+  (:arg-types unsigned-num t))
+
+(define-vop (logand-s128/unsigned)
+  (:translate logand)
+  (:args ((lo) :scs (signed-128-reg))
+         (mask :scs (unsigned-reg)))
+  (:arg-types signed-byte-128 unsigned-num)
+  (:results (r :scs (unsigned-reg)))
+  (:result-types unsigned-num)
+  (:vop-var vop)
+  (:save-p :compute-only)
+  (:generator 9
+    (if (eql mask most-positive-word)
+        (move r lo)
+        (inst and r lo mask))))
+
+(define-vop (logand-s128/unsigned/c logand-s128/unsigned)
+  (:args ((lo) :scs (signed-128-reg)))
+  (:info mask)
+  (:arg-types signed-byte-128 (:constant (satisfies logical-immediate-or-word-mask))))
 
 ;;;; Bignum stuff.
 
 (define-vop (bignum-length get-header-data)
   (:translate sb-bignum:%bignum-length)
   (:results (res :scs (unsigned-reg any-reg)))
-  (:policy :fast-safe)
   (:generator 6
-    (loadw res x 0 other-pointer-lowtag)
-    #.(assert (zerop (ash bignum-widetag
-                       (- n-fixnum-tag-bits n-widetag-bits))))
-    (inst lsr res res (if (sc-is res any-reg)
-                          (- n-widetag-bits n-fixnum-tag-bits)
-                          n-widetag-bits))))
+    (sc-case res
+      (unsigned-reg
+       #.(assert (subtypep 'sb-bignum:bignum-length '(unsigned-byte 32)))
+       (inst ldr (32-bit-reg res) (@ x (1+ (- other-pointer-lowtag)))))
+      (any-reg
+       (loadw res x 0 other-pointer-lowtag)
+       #.(assert (zerop (ash bignum-widetag
+                             (- n-fixnum-tag-bits n-widetag-bits))))
+       (inst lsr res res (if (sc-is res any-reg)
+                             (- n-widetag-bits n-fixnum-tag-bits)
+                             n-widetag-bits))))))
 
 (define-vop (bignum-set-length set-header-data)
-  (:translate sb-bignum:%bignum-set-length)
-  (:policy :fast-safe))
+  (:translate sb-bignum:%bignum-set-length))
 
 (define-full-reffer bignum-ref * bignum-digits-offset other-pointer-lowtag
   (unsigned-reg) unsigned-num sb-bignum:%bignum-ref)
@@ -1448,18 +1731,14 @@
 
 (define-vop (digit-0-or-plus)
   (:translate sb-bignum:%digit-0-or-plusp)
-  (:policy :fast-safe)
   (:args (digit :scs (unsigned-reg)))
   (:arg-types unsigned-num)
-  (:conditional)
-  (:info target not-p)
+  (:conditional :ge)
   (:generator 2
-    (inst cmp digit 0)
-    (inst b (if not-p :lt :ge) target)))
+    (inst cmp digit 0)))
 
 (define-vop (add-w/carry)
   (:translate sb-bignum:%add-with-carry)
-  (:policy :fast-safe)
   (:args (a :scs (unsigned-reg))
          (b :scs (unsigned-reg))
          (c :scs (unsigned-reg any-reg immediate)))
@@ -1480,7 +1759,6 @@
 
 (define-vop (sub-w/borrow)
   (:translate sb-bignum:%subtract-with-borrow)
-  (:policy :fast-safe)
   (:args (a :scs (unsigned-reg))
          (b :scs (unsigned-reg))
          (c :scs (unsigned-reg any-reg immediate)))
@@ -1500,9 +1778,323 @@
     (unless (eq (tn-kind borrow) :unused)
       (inst cset borrow :cs))))
 
+(define-vop (bignum-add-loop)
+  (:args (a* :scs (descriptor-reg))
+         (b* :scs (descriptor-reg))
+         (la :scs (unsigned-reg))
+         (lb :scs (unsigned-reg))
+         (r* :scs (descriptor-reg)))
+  (:arg-types bignum bignum unsigned-num bignum unsigned-num)
+  (:temporary (:sc unsigned-reg) length)
+  (:temporary (:sc unsigned-reg) n index digit-a digit-b a b r)
+  (:generator 10
+    (inst add-sub a a* #1=(- (* bignum-digits-offset n-word-bytes) other-pointer-lowtag))
+    (inst add-sub b b* #1#)
+    (inst add-sub r r* #1#)
+    (move length lb)
+
+    (inst adds index zr-tn zr-tn) ;; clear the carry flag
+
+    LOOP-B
+    (inst ldr digit-b (@ b (extend index :lsl 3)))
+    (inst ldr digit-a (@ a (extend index :lsl 3)))
+    (inst adcs n digit-a digit-b)
+    (inst str n (@ r (extend index :lsl 3)))
+    (inst add index index 1)
+    (inst sub length length 1)
+    (inst cbnz length LOOP-B)
+
+    (inst asr digit-b digit-b 63) ;; has the last digit of B
+    (inst sub length la lb)
+    (inst cbz length DONE)
+
+    ;; Add the sign digit with carry to the remaining digits of the longest bignum
+    LOOP-A
+    (inst ldr digit-a (@ a (extend index :lsl 3)))
+    (inst adcs n digit-a digit-b)
+    (inst str n (@ r (extend index :lsl 3)))
+
+    (inst add index index 1)
+    (inst sub length length 1)
+    (inst cbnz length LOOP-A)
+
+    DONE
+    (inst asr digit-a digit-a 63) ;; has the last digit of A
+    (inst adc n digit-a digit-b)
+    (inst str n (@ r (extend index :lsl 3)))))
+
+(define-vop (bignum-add-word-loop)
+  (:args (a* :scs (descriptor-reg))
+         (b :scs (unsigned-reg))
+         (la :scs (unsigned-reg))
+         (r* :scs (descriptor-reg)))
+  (:arg-types bignum unsigned-num unsigned-num bignum)
+  (:temporary (:sc unsigned-reg) length)
+  (:temporary (:sc unsigned-reg) n index digit-a digit-b a r)
+  (:generator 10
+    (inst add-sub a a* #1=(- (* bignum-digits-offset n-word-bytes) other-pointer-lowtag))
+    (inst add-sub r r* #1#)
+
+    (inst ldr digit-a (@ a))
+    (inst adds n digit-a b)
+    (inst str n (@ r))
+    (inst mov index 1)
+    (inst sub length la 1)
+
+    (inst asr digit-b b 63)
+    (inst cbz length DONE)
+
+    ;; Add the sign digit with carry to the remaining digits of the bignum
+    LOOP-A
+    (inst ldr digit-a (@ a (extend index :lsl 3)))
+    (inst adcs n digit-a digit-b)
+    (inst str n (@ r (extend index :lsl 3)))
+
+    (inst add index index 1)
+    (inst sub length length 1)
+    (inst cbnz length LOOP-A)
+
+    DONE
+    (inst asr digit-a digit-a 63) ;; has the last digit of A
+    (inst adc n digit-a digit-b)
+    (inst str n (@ r (extend index :lsl 3)))))
+
+(define-vop (bignum-sub-word-loop)
+  (:args (a* :scs (descriptor-reg))
+         (b :scs (unsigned-reg))
+         (la :scs (unsigned-reg))
+         (r* :scs (descriptor-reg)))
+  (:arg-types bignum unsigned-num unsigned-num bignum)
+  (:temporary (:sc unsigned-reg) length)
+  (:temporary (:sc unsigned-reg) n index digit-a digit-b a r)
+  (:generator 10
+    (inst add-sub a a* #1=(- (* bignum-digits-offset n-word-bytes) other-pointer-lowtag))
+    (inst add-sub r r* #1#)
+
+    (inst ldr digit-a (@ a))
+    (inst subs n digit-a b)
+    (inst str n (@ r))
+    (inst mov index 1)
+    (inst sub length la 1)
+
+    (inst asr digit-b b 63)
+    (inst cbz length DONE)
+
+    LOOP
+    (inst ldr digit-a (@ a (extend index :lsl 3)))
+    (inst sbcs n digit-a digit-b)
+    (inst str n (@ r (extend index :lsl 3)))
+
+    (inst add index index 1)
+    (inst sub length length 1)
+    (inst cbnz length LOOP)
+
+    DONE
+    (inst asr digit-a digit-a 63) ;; has the last digit of A
+    (inst sbc n digit-a digit-b)
+    (inst str n (@ r (extend index :lsl 3)))))
+
+(define-vop (word-sub-bignum-loop)
+  (:args (a :scs (unsigned-reg))
+         (b* :scs (descriptor-reg))
+         (lb :scs (unsigned-reg))
+         (r* :scs (descriptor-reg)))
+  (:arg-types unsigned-num bignum unsigned-num bignum)
+  (:temporary (:sc unsigned-reg) length)
+  (:temporary (:sc unsigned-reg) n index digit-a digit-b b r)
+  (:generator 10
+    (inst add-sub b b* #1=(- (* bignum-digits-offset n-word-bytes) other-pointer-lowtag))
+    (inst add-sub r r* #1#)
+
+    (inst ldr digit-b (@ b))
+    (inst subs n a digit-b)
+    (inst str n (@ r))
+    (inst mov index 1)
+    (inst sub length lb 1)
+
+    (inst asr digit-a a 63)
+    (inst cbz length DONE)
+
+    LOOP
+    (inst ldr digit-b (@ b (extend index :lsl 3)))
+    (inst sbcs n digit-a digit-b)
+    (inst str n (@ r (extend index :lsl 3)))
+
+    (inst add index index 1)
+    (inst sub length length 1)
+    (inst cbnz length LOOP)
+
+    DONE
+    (inst asr digit-b digit-b 63) ;; has the last digit of B
+    (inst sbc n digit-a digit-b)
+    (inst str n (@ r (extend index :lsl 3)))))
+
+(define-vop (bignum-negate-loop)
+  (:args (a* :scs (descriptor-reg) :to :save)
+         (l :scs (unsigned-reg) :target length)
+         (r* :scs (descriptor-reg) :to :save))
+  (:arg-types bignum unsigned-num bignum)
+  (:temporary (:sc unsigned-reg :from (:argument 1)) length)
+  (:temporary (:sc unsigned-reg) index a r)
+  (:results (last1 :scs (unsigned-reg))
+            (last2 :scs (unsigned-reg)))
+  (:result-types unsigned-num unsigned-num)
+  (:generator 10
+    (inst add-sub a a* #1=(- (* bignum-digits-offset n-word-bytes) other-pointer-lowtag))
+    (inst add-sub r r* #1#)
+    (inst mov last2 0)
+    (inst subs index zr-tn zr-tn) ;; set carry
+    (move length l)
+    LOOP
+    (move last1 last2)
+    (inst ldr last2 (@ a (extend index :lsl 3)))
+    (inst sbcs last2 zr-tn last2)
+    (inst str last2 (@ r (extend index :lsl 3)))
+    (inst add index index 1)
+    (inst sub length length 1)
+    (inst cbnz length LOOP)))
+
+(define-vop (bignum-negate-in-place-loop)
+  (:args (a* :scs (descriptor-reg) :to :save)
+         (l :scs (unsigned-reg) :target length))
+  (:arg-types bignum unsigned-num)
+  (:temporary (:sc unsigned-reg :from (:argument 1)) length)
+  (:temporary (:sc unsigned-reg) a)
+  (:generator 10
+    (inst subs a a* (- other-pointer-lowtag (* bignum-digits-offset n-word-bytes))) ;; set carry
+    (move length l)
+    LOOP
+    (inst ldr tmp-tn (@ a))
+    (inst sbcs tmp-tn zr-tn tmp-tn)
+    (inst str tmp-tn (@ a n-word-bytes :post-index))
+    (inst sub length length 1)
+    (inst cbnz length LOOP)))
+
+(define-vop (bignum-negate-last-two-loop)
+  (:args (a* :scs (descriptor-reg) :to :save)
+         (l :scs (unsigned-reg) :target length))
+  (:arg-types bignum unsigned-num)
+  (:temporary (:sc unsigned-reg :from (:argument 1)) length)
+  (:temporary (:sc unsigned-reg) a)
+  (:results (last1 :scs (unsigned-reg))
+            (last2 :scs (unsigned-reg)))
+  (:result-types unsigned-num unsigned-num)
+  (:generator 10
+    (inst subs a a* (- other-pointer-lowtag (* bignum-digits-offset n-word-bytes))) ;; set carry
+    (move length l)
+    (inst mov last2 0)
+    LOOP
+    (move last1 last2)
+    (inst ldr last2 (@ a n-word-bytes :post-index))
+    (inst sbcs last2 zr-tn last2)
+    (inst sub length length 1)
+    (inst cbnz length LOOP)))
+
+(define-vop (bignum-mult-and-add-word-loop)
+  (:args (a* :scs (descriptor-reg))
+         (b :scs (unsigned-reg))
+         (la :scs (unsigned-reg) :target length)
+         (r* :scs (descriptor-reg)))
+  (:arg-types bignum unsigned-num unsigned-num bignum)
+  (:temporary (:sc unsigned-reg) length)
+  (:temporary (:sc unsigned-reg) index digit-a a r
+              lo hi)
+  (:generator 10
+    (inst add-sub a a* #1=(- (* bignum-digits-offset n-word-bytes) other-pointer-lowtag))
+    (inst add-sub r r* #1#)
+
+    (move length la)
+    (inst mov hi 0)
+    (inst adds index zr-tn zr-tn) ;; clear carry
+
+    LOOP
+    (inst ldr digit-a (@ a (extend index :lsl 3)))
+    (inst mul lo digit-a b)
+    (inst adcs lo lo hi)
+    (inst umulh hi digit-a b)
+
+    (inst str lo (@ r (extend index :lsl 3)))
+
+    (inst add index index 1)
+    (inst sub length length 1)
+    (inst cbnz length LOOP)
+
+    (inst adc hi hi zr-tn)
+    (inst str hi (@ r (extend index :lsl 3)))))
+
+(define-vop (bignum-multiply-loop)
+  (:args (a* :scs (descriptor-reg))
+         (la :scs (unsigned-reg))
+         (b* :scs (descriptor-reg))
+         (lb :scs (unsigned-reg))
+         (r* :scs (descriptor-reg)))
+  (:arg-types bignum unsigned-num bignum unsigned-num bignum)
+  (:temporary (:sc descriptor-reg) a b-base b r-row-base r)
+  (:temporary (:sc unsigned-reg) outer-len inner-len
+                                 x b-digit r-digit lo hi carry)
+  (:generator 40
+    (inst add-sub a a* (- (* bignum-digits-offset n-word-bytes) other-pointer-lowtag))
+    (inst add-sub b-base b* (- (* bignum-digits-offset n-word-bytes) other-pointer-lowtag))
+    (inst add-sub r-row-base r* (- (* bignum-digits-offset n-word-bytes) other-pointer-lowtag))
+
+
+    (inst ldr x (@ a n-word-bytes :post-index))
+    (inst mov b b-base)
+    (inst mov r r-row-base)
+    (inst mov inner-len lb)
+    (inst adds hi zr-tn zr-tn) ;; clear carry
+
+    ROW0-LOOP
+    (inst ldr b-digit (@ b n-word-bytes :post-index))
+    (inst mul lo b-digit x)
+    (inst adcs lo lo hi)
+    (inst umulh hi b-digit x)
+    (inst str lo (@ r n-word-bytes :post-index))
+    (inst sub inner-len inner-len 1)
+    (inst cbnz inner-len ROW0-LOOP)
+
+    (inst adc hi hi zr-tn)
+    (inst str hi (@ r))
+
+    (inst subs outer-len la 1)
+    (inst b :eq DONE)
+
+    (inst add r-row-base r-row-base n-word-bytes)
+
+    OUTER-LOOP
+    (inst ldr x (@ a n-word-bytes :post-index))
+    (inst mov b b-base)
+    (inst mov r r-row-base)
+    (inst mov inner-len lb)
+    (inst adds carry zr-tn zr-tn) ;; clear carry
+
+    INNER-LOOP
+    (inst ldr b-digit (@ b n-word-bytes :post-index))
+    (inst ldr r-digit (@ r))
+
+    (inst mul lo b-digit x)
+    (inst umulh hi b-digit x)
+
+    (inst adcs lo lo carry)
+    (inst adc carry hi zr-tn)
+
+    (inst adds lo lo r-digit)
+
+    (inst str lo (@ r n-word-bytes :post-index))
+    (inst sub inner-len inner-len 1)
+    (inst cbnz inner-len INNER-LOOP)
+
+    (inst adc carry carry zr-tn)
+    (inst str carry (@ r))
+
+    (inst add r-row-base r-row-base n-word-bytes)
+    (inst subs outer-len outer-len 1)
+    (inst b :ne OUTER-LOOP)
+
+    DONE))
+
 (define-vop (bignum-mult-and-add-3-arg)
   (:translate sb-bignum:%multiply-and-add)
-  (:policy :fast-safe)
   (:args (x :scs (unsigned-reg) :to :result)
          (y :scs (unsigned-reg) :to :result)
          (carry-in :scs (unsigned-reg)))
@@ -1518,7 +2110,6 @@
 
 (define-vop (bignum-mult-and-add-4-arg)
   (:translate sb-bignum:%multiply-and-add)
-  (:policy :fast-safe)
   (:args (x :scs (unsigned-reg) :to :result)
          (y :scs (unsigned-reg) :target lo)
          (prev :scs (unsigned-reg) :to :result)
@@ -1537,7 +2128,6 @@
 
 (define-vop (bignum-mult)
   (:translate sb-bignum:%multiply)
-  (:policy :fast-safe)
   (:args (x :scs (unsigned-reg) :to :result)
          (y :scs (unsigned-reg) :to :result))
   (:arg-types unsigned-num unsigned-num)
@@ -1550,7 +2140,6 @@
 
 (define-vop (mulhi)
   (:translate %multiply-high)
-  (:policy :fast-safe)
   (:args (x :scs (unsigned-reg))
          (y :scs (unsigned-reg)))
   (:arg-types unsigned-num unsigned-num)
@@ -1561,7 +2150,6 @@
 
 (define-vop (mulhi/fx)
   (:translate %multiply-high)
-  (:policy :fast-safe)
   (:args (x :scs (any-reg))
          (y :scs (unsigned-reg)))
   (:arg-types positive-fixnum unsigned-num)
@@ -1574,7 +2162,6 @@
 
 (define-vop ()
   (:translate %signed-multiply-high)
-  (:policy :fast-safe)
   (:args (x :scs (signed-reg))
          (y :scs (signed-reg)))
   (:arg-types signed-num signed-num)
@@ -1583,9 +2170,52 @@
   (:generator 20
     (inst smulh hi x y)))
 
+(deftransform sb-bignum:%bigfloor ((div-high div-low divisor) * * :result result)
+  #-darwin
+  (if (sb-c::lvar-single-value-p result)
+      `(values (sb-alien:alien-funcall
+                (sb-alien:extern-alien "sb_udivmodti4"
+                                       (function (sb-alien:unsigned 64)
+                                                 (sb-alien:unsigned 64)
+                                                 (sb-alien:unsigned 64)
+                                                 (sb-alien:unsigned 64)
+                                                 (sb-alien:unsigned 64)))
+                div-low div-high divisor 0)
+               0)
+      `(with-alien ((rem (sb-alien:unsigned 64)))
+         (values (sb-alien:alien-funcall (sb-alien:extern-alien "sb_udivmodti4"
+                                                                (function (sb-alien:unsigned 64)
+                                                                          (sb-alien:unsigned 64)
+                                                                          (sb-alien:unsigned 64)
+                                                                          (sb-alien:unsigned 64)
+                                                                          (* (sb-alien:unsigned 64))))
+                                         div-low div-high divisor (addr rem))
+                 rem)))
+  #+darwin
+  (if (sb-c::lvar-single-value-p result)
+      `(values (sb-alien:alien-funcall
+                (sb-alien:extern-alien  "__udivmodti4"
+                                        (function (sb-alien:unsigned 64)
+                                                  (sb-alien:unsigned 64)
+                                                  (sb-alien:unsigned 64)
+                                                  (sb-alien:unsigned 64)
+                                                  (sb-alien:unsigned 64)
+                                                  (sb-alien:unsigned 64)))
+                div-low div-high divisor 0 0)
+               0)
+      `(with-alien ((rem (sb-alien:unsigned 64)))
+         (values (sb-alien:alien-funcall (sb-alien:extern-alien "__udivmodti4"
+                                                                (function (sb-alien:unsigned 64)
+                                                                          (sb-alien:unsigned 64)
+                                                                          (sb-alien:unsigned 64)
+                                                                          (sb-alien:unsigned 64)
+                                                                          (sb-alien:unsigned 64)
+                                                                          (* (sb-alien:unsigned 64))))
+                                         div-low div-high divisor 0 (addr rem))
+                 rem))))
+#+nil
 (define-vop (bignum-floor)
   (:translate sb-bignum:%bigfloor)
-  (:policy :fast-safe)
   (:args (div-high :scs (unsigned-reg) :target rem)
          (div-low :scs (unsigned-reg) :target quo)
          (divisor :scs (unsigned-reg)))
@@ -1606,12 +2236,16 @@
         (unless (= i 64)
           (inst adc rem rem rem))))))
 
-(define-vop (half-bignum-floor bignum-floor)
+(define-vop (half-bignum-floor)
   (:translate sb-bignum:%half-bigfloor)
   (:args (div-high :scs (unsigned-reg) :to :save)
          (div-low :scs (unsigned-reg) :target x)
          (divisor :scs (unsigned-reg) :to (:result 1)))
+  (:arg-types unsigned-num unsigned-num unsigned-num)
   (:temporary (:sc unsigned-reg :from (:argument 1)) x)
+  (:results (quo :scs (unsigned-reg) :from (:argument 1))
+            (rem :scs (unsigned-reg) :from (:argument 0)))
+  (:result-types unsigned-num unsigned-num)
   (:generator 30
     (move x div-low)
     (inst bfm x div-high 32 31)
@@ -1620,7 +2254,6 @@
 
 (define-vop (signify-digit)
   (:translate sb-bignum:%fixnum-digit-with-correct-sign)
-  (:policy :fast-safe)
   (:args (digit :scs (unsigned-reg)))
   (:arg-types unsigned-num)
   (:results (res :scs (any-reg signed-reg)))
@@ -1632,7 +2265,6 @@
 
 (define-vop (digit-ashr)
   (:translate sb-bignum:%ashr)
-  (:policy :fast-safe)
   (:args (digit :scs (unsigned-reg))
          (count :scs (unsigned-reg immediate)))
   (:arg-types unsigned-num positive-fixnum)
@@ -1654,16 +2286,13 @@
   (:generator 1
     (inst lsl result digit count)))
 
-(define-vop (*/signed=>integer)
+(define-vop (*/signed=>s128)
   (:translate *)
-  (:args (x :scs (signed-reg))
-         (y :scs (signed-reg immediate)))
+  (:args (x :scs (signed-reg) :to :save)
+         (y :scs (signed-reg immediate) :to :save))
   (:arg-types signed-num signed-num)
-  (:temporary (:sc signed-reg) high low)
-  (:temporary (:sc signed-reg :from (:argument 2)) header)
-  (:temporary (:scs (non-descriptor-reg) :offset lr-offset) lr)
-  (:results (r :scs (descriptor-reg)))
-  (:policy :fast-safe)
+  (:results ((lo hi) :scs (signed-128-reg)))
+  (:result-types signed-byte-128)
   (:vop-var vop)
   (:generator 10
     (let ((value (and (sc-is y immediate)
@@ -1672,14 +2301,132 @@
                   (plusp value)
                   (= (logcount value) 1))
              (let ((shift (1- (integer-length value))))
-               (inst lsl low x shift)
-               (inst asr high x (- 64 shift))))
+               (inst lsl lo x shift)
+               (inst asr hi x (- 64 shift))))
             (t
              (when value
-               (load-immediate-word high value)
-               (setf y high))
-             (inst mul low x y)
-             (inst smulh high x y))))
+               (load-immediate-word lo value)
+               (setf y lo))
+             (inst smulh hi x y)
+             (inst mul lo x y))))))
+
+(define-vop (*/s128*s128=>s128)
+  (:translate *)
+  (:args ((lo-x hi-x) :scs (signed-128-reg) :target lo)
+         ((lo-y hi-y) :scs (signed-128-reg)))
+  (:arg-types signed-byte-128 signed-byte-128)
+  (:results ((lo hi) :scs (signed-128-reg)))
+  (:result-types signed-byte-128)
+  (:vop-var vop)
+  (:generator 12
+    (cond
+      ((location= lo-x lo-y) ;; a square
+       (inst umulh tmp-tn lo-x lo-x)
+       (inst mul   hi     hi-x lo-x)
+       (inst add   hi     tmp-tn   (lsl hi 1))
+       (inst mul   lo     lo-x lo-x))
+      (t
+       (when (location= lo lo-y)
+         (rotatef lo-x lo-y)
+         (rotatef hi-x hi-y))
+       (inst umulh tmp-tn lo-x lo-y)
+       (inst madd  hi     hi-x lo-y tmp-tn)
+       (inst madd  hi     lo-x hi-y hi)
+       (inst mul   lo     lo-x lo-y)))))
+
+(define-vop (*/s128*signed=>s128)
+  (:translate *)
+  (:args ((lo-x hi-x) :scs (signed-128-reg) :target lo)
+         (y :scs (signed-reg)))
+  (:arg-types signed-byte-128 signed-num)
+  (:results ((lo hi) :scs (signed-128-reg)))
+  (:result-types signed-byte-128)
+  (:vop-var vop)
+  (:generator 11
+    (cond
+      ((location= lo lo-x)
+       (inst umulh tmp-tn lo-x y)
+       (inst madd  tmp-tn hi-x y tmp-tn)
+       (inst asr   hi y 63)
+       (inst madd  hi lo-x hi tmp-tn)
+       (inst mul   lo lo-x y))
+      (t
+       (inst umulh lo lo-x y)
+       (inst madd  lo hi-x y lo)
+       (inst asr   hi y 63)
+       (inst madd  hi lo-x hi lo)
+       (inst mul   lo lo-x y)))))
+
+(define-vop (*/signed*s128=>s128 */s128*signed=>s128)
+  (:translate *)
+  (:args (y :scs (signed-reg))
+         ((lo-x hi-x) :scs (signed-128-reg)))
+  (:arg-types signed-num signed-byte-128))
+
+(define-vop (*/unsigned=>integer)
+  (:translate *)
+  (:args (x :scs (unsigned-reg))
+         (y :scs (unsigned-reg immediate)))
+  (:arg-types unsigned-num unsigned-num)
+  (:temporary (:sc unsigned-reg) high low)
+  (:temporary (:sc unsigned-reg :from (:argument 2)) header)
+  (:temporary (:scs (non-descriptor-reg) :offset lr-offset) lr)
+  (:results (r :scs (descriptor-reg)))
+  (:vop-var vop)
+  (:generator 20
+    (let ((value (and (sc-is y immediate)
+                        (tn-value y))))
+        (cond ((and value
+                    (plusp value)
+                    (= (logcount value) 1))
+               (let ((shift (1- (integer-length value))))
+                 (inst lsl low x shift)
+                 (inst lsr high x (- n-word-bits shift))))
+              (t
+               (when (sc-is y immediate)
+                 (load-immediate-word low value)
+                 (setf y low))
+               ;; Put UMULH first, avoids the madd peephole optimizers
+               (inst umulh high x y)
+               (inst mul low x y))))
+    (inst mov header (bignum-header-for-length 3))
+    (inst tbnz high 63 allocate)
+    (inst mov header (bignum-header-for-length 2))
+    (inst cbnz high allocate)
+    (inst tbnz low 63 allocate)
+    (inst adds r low low)
+    (inst b :vc done)
+    (inst mov header (bignum-header-for-length 1))
+    allocate
+    (with-fixed-allocation
+        (r lr nil (+ 2 bignum-digits-offset))
+      (storew-pair header 0 low bignum-digits-offset tmp-tn)
+      (storew high tmp-tn 2))
+    DONE))
+
+(define-vop (ash-left-add-signed)
+  (:translate ash-left-add)
+  (:args (x :scs (signed-reg))
+         (shift :scs (unsigned-reg immediate))
+         (add :scs (unsigned-reg)))
+  (:arg-types signed-num unsigned-num unsigned-num)
+  (:temporary (:sc signed-reg) high low)
+  (:temporary (:sc signed-reg :from (:argument 2)) header)
+  (:temporary (:scs (non-descriptor-reg) :offset lr-offset) lr)
+  (:results (r :scs (descriptor-reg)))
+  (:vop-var vop)
+  (:generator 10
+    (sc-case shift
+      (immediate
+       (let ((shift (tn-value shift)))
+         (inst add low add (lsl x shift))
+         (inst asr high x (- n-word-bits shift))))
+      (t
+       (inst lsl low x shift)
+       (inst add low low add)
+       (inst mvn tmp-tn shift)
+       (inst asr high x 1)
+       (inst asr high high tmp-tn)))
     (inst mov header (bignum-header-for-length 2))
     (inst cmp high (asr low 63))
     (inst b :ne allocate)
@@ -1695,32 +2442,57 @@
       (storew high tmp-tn 2))
     DONE))
 
-(define-vop (*/unsigned=>integer)
-  (:translate *)
+(define-vop ()
+  (:translate ash-left-word-add)
+  (:args (x :scs (signed-reg))
+         (add :scs (unsigned-reg)))
+  (:arg-types signed-num unsigned-num)
+  (:temporary (:sc signed-reg) header  #+bignum-assertions high)
+  (:temporary (:scs (non-descriptor-reg) :offset lr-offset) lr)
+  (:results (r :scs (descriptor-reg)))
+  (:vop-var vop)
+  (:generator 10
+    #+bignum-assertions
+    (progn (move high x)
+           (setf x high))
+    (inst mov header (bignum-header-for-length 2))
+    (inst cmp x (asr add 63))
+    (inst b :ne allocate)
+    (inst adds r add add)
+    (inst b :vc done)
+    (inst mov header (bignum-header-for-length 1))
+    #+bignum-assertions
+    (inst mov x 0)
+    allocate
+    (with-fixed-allocation
+        (r lr nil (+ 2 bignum-digits-offset))
+      (storew-pair header 0 add bignum-digits-offset tmp-tn)
+      (storew x tmp-tn 2))
+    DONE))
+
+(define-vop (ash-left-add-unsigned)
+  (:translate ash-left-add)
   (:args (x :scs (unsigned-reg))
-         (y :scs (unsigned-reg immediate)))
-  (:arg-types unsigned-num unsigned-num)
+         (shift :scs (unsigned-reg immediate))
+         (add :scs (unsigned-reg)))
+  (:arg-types unsigned-num unsigned-num unsigned-num)
   (:temporary (:sc unsigned-reg) high low)
   (:temporary (:sc unsigned-reg :from (:argument 2)) header)
   (:temporary (:scs (non-descriptor-reg) :offset lr-offset) lr)
   (:results (r :scs (descriptor-reg)))
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 12
-    (let ((value (and (sc-is y immediate)
-                        (tn-value y))))
-        (cond ((and value
-                    (plusp value)
-                    (= (logcount value) 1))
-               (let ((shift (1- (integer-length value))))
-                 (inst lsl low x shift)
-                 (inst lsr high x (- n-word-bits shift))))
-              (t
-               (when (sc-is y immediate)
-                 (load-immediate-word high value)
-                 (setf y high))
-               (inst mul low x y)
-               (inst umulh high x y))))
+    (sc-case shift
+      (immediate
+       (let ((shift (tn-value shift)))
+         (inst add low add (lsl x shift))
+         (inst lsr high x (- n-word-bits shift))))
+      (t
+       (inst lsl low x shift)
+       (inst add low low add)
+       (inst mvn tmp-tn shift)
+       (inst lsr high x 1)
+       (inst lsr high high tmp-tn)))
     (inst mov header (bignum-header-for-length 3))
     (inst tbnz high 63 allocate)
     (inst mov header (bignum-header-for-length 2))
@@ -1745,46 +2517,14 @@
   (:temporary (:sc signed-reg :from (:argument 2)) header)
   (:temporary (:scs (non-descriptor-reg) :offset lr-offset) lr)
   (:results (r :scs (descriptor-reg)))
-  (:policy :fast-safe)
   (:vop-var vop)
-  (:generator 10
+  (:generator 20
     (if (sc-is y immediate)
         (let ((y (tn-value y)))
           (if (minusp y)
               (inst subs low x (add-sub-immediate (- y) high))
               (inst adds low x (add-sub-immediate y high))))
         (inst adds low x y))
-    (inst csetm high :cs)
-    (inst mov header (bignum-header-for-length 2))
-    (inst b :vs allocate)
-    (inst adds r low low)
-    (inst b :vc done)
-    (inst mov header (bignum-header-for-length 1))
-    allocate
-    (with-fixed-allocation
-        (r lr nil (+ 2 bignum-digits-offset))
-      (storew-pair header 0 low bignum-digits-offset tmp-tn)
-      (storew high tmp-tn 2))
-    DONE))
-
-(define-vop (-/signed=>integer)
-  (:translate -)
-  (:args (x :scs (signed-reg))
-         (y :scs (signed-reg immediate)))
-  (:arg-types signed-num signed-num)
-  (:temporary (:sc signed-reg) high low)
-  (:temporary (:sc signed-reg :from (:argument 2)) header)
-  (:temporary (:scs (non-descriptor-reg) :offset lr-offset) lr)
-  (:results (r :scs (descriptor-reg)))
-  (:policy :fast-safe)
-  (:vop-var vop)
-  (:generator 10
-    (if (sc-is y immediate)
-        (let ((y (tn-value y)))
-          (if (minusp y)
-              (inst adds low x (add-sub-immediate (- y) high))
-              (inst subs low x (add-sub-immediate y high))))
-        (inst subs low x y))
     (inst csetm high :cs)
     (inst mov header (bignum-header-for-length 2))
     (inst b :vs allocate)
@@ -1807,9 +2547,8 @@
   (:temporary (:sc unsigned-reg :from (:argument 2)) header)
   (:temporary (:scs (non-descriptor-reg) :offset lr-offset) lr)
   (:results (r :scs (descriptor-reg)))
-  (:policy :fast-safe)
   (:vop-var vop)
-  (:generator 10
+  (:generator 20
     (inst adds low x (if (sc-is y immediate)
                          (add-sub-immediate (tn-value y) high)
                          y))
@@ -1836,9 +2575,8 @@
   (:temporary (:sc unsigned-reg :from (:argument 2)) header)
   (:temporary (:scs (non-descriptor-reg) :offset lr-offset) lr)
   (:results (r :scs (descriptor-reg)))
-  (:policy :fast-safe)
   (:vop-var vop)
-  (:generator 10
+  (:generator 20
     (inst subs low x (if (sc-is y immediate)
                          (add-sub-immediate (tn-value y) high)
                          y))
@@ -1860,6 +2598,153 @@
       (storew high tmp-tn 2))
     DONE))
 
+(define-vop (+/signed=>s128)
+  (:translate +)
+  (:boxing-variant +/signed=>integer)
+  (:args (x :scs (signed-reg))
+         (y :scs (signed-reg)))
+  (:arg-types signed-num signed-num)
+  (:results ((lo hi) :scs (signed-128-reg)))
+  (:result-types signed-byte-128)
+  (:generator 10
+    (inst adds lo x y)
+    (inst csetm hi :lt)))
+
+(define-vop (+/unsigned=>s128)
+  (:translate +)
+  (:boxing-variant +/unsigned=>integer)
+  (:args (x :scs (unsigned-reg))
+         (y :scs (unsigned-reg)))
+  (:arg-types unsigned-num unsigned-num)
+  (:results ((lo hi) :scs (signed-128-reg)))
+  (:result-types signed-byte-128)
+  (:generator 10
+    (inst adds lo x y)
+    (inst cset hi :cs)))
+
+(define-vop (+/unsigned-signed=>s128)
+  (:translate +)
+  (:args (x :scs (unsigned-reg) :target lo)
+         (y :scs (signed-reg)))
+  (:arg-types unsigned-num signed-num)
+  (:results ((lo hi) :scs (signed-128-reg)))
+  (:result-types signed-byte-128)
+  (:generator 10
+    (inst asr tmp-tn y 63)
+    (inst adds lo x y)
+    (inst cinc hi tmp-tn :cs)))
+
+(define-vop (+/signed-unsigned=>s128 +/unsigned-signed=>s128)
+  (:args (y :scs (signed-reg) :to :save)
+         (x :scs (unsigned-reg) :target lo))
+  (:arg-types signed-num unsigned-num))
+
+(define-vop (+/s128=>s128)
+  (:translate +)
+  (:args ((lo-x hi-x) :scs (signed-128-reg) :target lo)
+         ((lo-y hi-y) :scs (signed-128-reg)))
+  (:arg-types signed-byte-128 signed-byte-128)
+  (:results ((lo hi) :scs (signed-128-reg)))
+  (:result-types signed-byte-128)
+  (:generator 12
+    (inst adds lo lo-x lo-y)
+    (inst adc  hi hi-x hi-y)))
+
+(define-vop (+/s128+signed=>s128)
+  (:translate +)
+  (:args ((lo-x hi-x) :scs (signed-128-reg) :target lo)
+         (y :scs (signed-reg)))
+  (:arg-types signed-byte-128 signed-num)
+  (:results ((lo hi) :scs (signed-128-reg)))
+  (:result-types signed-byte-128)
+  (:generator 11
+    (inst asr  tmp-tn y 63)
+    (inst adds lo lo-x y)
+    (inst adc  hi hi-x tmp-tn)))
+
+(define-vop (+/signed+s128=>s128 +/s128+signed=>s128)
+  (:translate +)
+  (:args (y :scs (signed-reg))
+         ((lo-x hi-x) :scs (signed-128-reg) :target lo))
+  (:arg-types signed-num signed-byte-128))
+
+(define-vop (-/signed=>integer)
+  (:translate -)
+  (:args (x :scs (signed-reg))
+         (y :scs (signed-reg immediate)))
+  (:arg-types signed-num signed-num)
+  (:temporary (:sc signed-reg) high low)
+  (:temporary (:sc signed-reg :from (:argument 2)) header)
+  (:temporary (:scs (non-descriptor-reg) :offset lr-offset) lr)
+  (:results (r :scs (descriptor-reg)))
+  (:vop-var vop)
+  (:generator 20
+    (if (sc-is y immediate)
+        (let ((y (tn-value y)))
+          (if (minusp y)
+              (inst adds low x (add-sub-immediate (- y) high))
+              (inst subs low x (add-sub-immediate y high))))
+        (inst subs low x y))
+    (inst csetm high :cs)
+    (inst mov header (bignum-header-for-length 2))
+    (inst b :vs allocate)
+    (inst adds r low low)
+    (inst b :vc done)
+    (inst mov header (bignum-header-for-length 1))
+    allocate
+    (with-fixed-allocation
+        (r lr nil (+ 2 bignum-digits-offset))
+      (storew-pair header 0 low bignum-digits-offset tmp-tn)
+      (storew high tmp-tn 2))
+    DONE))
+
+(define-vop (-/signed-signed=>s128)
+  (:translate -)
+  (:boxing-variant -/signed=>integer)
+  (:args (x :scs (signed-reg) :target lo)
+         (y :scs (signed-reg)))
+  (:arg-types signed-num signed-num)
+  (:results ((lo hi) :scs (signed-128-reg)))
+  (:result-types signed-byte-128)
+  (:generator 10
+    (inst subs lo x y)
+    (inst csetm hi :lt)))
+
+(define-vop (-/s128-s128=>s128)
+  (:translate -)
+  (:args ((lo-x hi-x) :scs (signed-128-reg) :target lo)
+         ((y-lo y-hi) :scs (signed-128-reg)))
+  (:arg-types signed-byte-128 signed-byte-128)
+  (:results ((lo hi) :scs (signed-128-reg)))
+  (:result-types signed-byte-128)
+  (:generator 13
+    (inst subs lo lo-x y-lo)
+    (inst sbc  hi hi-x y-hi)))
+
+(define-vop (-/s128-signed=>s128)
+  (:translate -)
+  (:args ((lo-x hi-x) :scs (signed-128-reg) :target lo)
+         (y :scs (signed-reg)))
+  (:arg-types signed-byte-128 signed-num)
+  (:results ((lo hi) :scs (signed-128-reg)))
+  (:result-types signed-byte-128)
+  (:generator 12
+    (inst asr  tmp-tn y 63)
+    (inst subs lo lo-x y)
+    (inst sbc  hi hi-x tmp-tn)))
+
+(define-vop (-/signed-s128=>s128)
+  (:translate -)
+  (:args (y :scs (signed-reg))
+         ((lo-x hi-x) :scs (signed-128-reg)))
+  (:arg-types signed-num signed-byte-128)
+  (:results ((lo hi) :scs (signed-128-reg)))
+  (:result-types signed-byte-128)
+  (:generator 12
+    (inst asr  tmp-tn y 63)
+    (inst subs lo y lo-x)
+    (inst sbc  hi tmp-tn hi-x)))
+
 (define-vop (%negate/unsigned=>integer)
   (:translate %negate)
   (:args (x :scs (unsigned-reg)))
@@ -1868,9 +2753,8 @@
   (:temporary (:sc unsigned-reg :from (:argument 2)) header)
   (:temporary (:scs (non-descriptor-reg) :offset lr-offset) lr)
   (:results (r :scs (descriptor-reg)))
-  (:policy :fast-safe)
   (:vop-var vop)
-  (:generator 10
+  (:generator 20
     (inst negs low x)
     (inst mov header (bignum-header-for-length 2))
     (inst csetm high :cc)
@@ -1898,9 +2782,8 @@
   (:temporary (:sc signed-reg :from (:argument 2)) header)
   (:temporary (:scs (non-descriptor-reg) :offset lr-offset) lr)
   (:results (r :scs (descriptor-reg)))
-  (:policy :fast-safe)
   (:vop-var vop)
-  (:generator 10
+  (:generator 20
     (inst negs low x)
     (inst csetm high :cs)
     (inst mov header (bignum-header-for-length 2))
@@ -1914,6 +2797,28 @@
       (storew-pair header 0 low bignum-digits-offset tmp-tn)
       (storew high tmp-tn 2))
     DONE))
+
+(define-vop (%negate/signed=>s128)
+  (:translate %negate)
+  (:boxing-variant %negate/signed=>integer)
+  (:args (x :scs (signed-reg) :target lo))
+  (:arg-types signed-num)
+  (:results ((lo hi) :scs (signed-128-reg)))
+  (:result-types signed-byte-128)
+  (:generator 10
+    (inst negs lo x)
+    (inst csetm hi :lt)))
+
+(define-vop (%negate/s128=>s128)
+  (:translate %negate)
+  (:args ((lo-x hi-x) :scs (signed-128-reg) :target lo))
+  (:arg-types signed-byte-128)
+  (:results ((lo hi) :scs (signed-128-reg)))
+  (:result-types signed-byte-128)
+  (:generator 12
+    (inst negs lo lo-x)
+    (inst sbc  hi zr-tn hi-x)))
+
 
 (define-vop (overflow*-fixnum)
   (:translate overflow*)
@@ -1924,7 +2829,6 @@
   (:temporary (:sc signed-reg) high)
   (:results (r :scs (any-reg) :from :load))
   (:result-types tagged-num)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 1
     (let* ((*location-context* (unless (eq type 'fixnum)
@@ -1956,7 +2860,6 @@
   (:temporary (:sc signed-reg) high)
   (:results (r :scs (signed-reg) :from :load))
   (:result-types signed-num)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 3
     (let* ((*location-context* (unless (eq type 'fixnum)
@@ -1989,7 +2892,6 @@
   (:temporary (:sc signed-reg) high)
   (:results (r :scs (unsigned-reg) :from :load))
   (:result-types unsigned-num)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 2
     (let* ((*location-context* (unless (eq type 'fixnum)
@@ -2008,7 +2910,6 @@
   (:temporary (:sc unsigned-reg) high)
   (:results (r :scs (unsigned-reg) :from :load))
   (:result-types unsigned-num)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 2
     (let* ((*location-context* (unless (eq type 'fixnum)
@@ -2041,7 +2942,6 @@
   (:temporary (:sc unsigned-reg) high)
   (:results (r :scs (unsigned-reg) :from :load))
   (:result-types unsigned-num)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 5
     (let* ((*location-context* (unless (eq type 'fixnum)
@@ -2065,7 +2965,6 @@
   (:temporary (:sc unsigned-reg) high)
   (:results (r :scs (signed-reg) :from :load))
   (:result-types signed-num)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 6
     (let* ((*location-context* (unless (eq type 'fixnum)
@@ -2094,7 +2993,6 @@
   (:info type)
   (:results (r :scs (signed-reg)))
   (:result-types signed-num)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 2
     (let* ((*location-context* (unless (eq type 'fixnum)
@@ -2103,6 +3001,28 @@
       (if (sc-is y immediate)
           (let ((y (tn-value y)))
             (if (minusp y)
+                (inst subs r x (add-sub-immediate (- y)))
+                (inst adds r x (add-sub-immediate y))))
+          (inst adds r x y))
+      (inst b :vs error))))
+
+(define-vop (overflow+-fixnum)
+  (:translate overflow+)
+  (:args (x :scs (any-reg))
+         (y :scs (any-reg immediate)))
+  (:arg-types tagged-num tagged-num)
+  (:info type)
+  (:results (r :scs (any-reg)))
+  (:result-types tagged-num)
+  (:vop-var vop)
+  (:generator 1
+    (let* ((*location-context* (unless (eq type 'fixnum)
+                                 type))
+           (error (generate-error-code vop 'sb-kernel::add-sub-overflow-error r)))
+      (if (sc-is y immediate)
+          (let ((y (fixnumize (tn-value y))))
+            (if (and (minusp y)
+                     (/= y #.(fixnumize most-negative-fixnum)))
                 (inst subs r x (add-sub-immediate (- y)))
                 (inst adds r x (add-sub-immediate y))))
           (inst adds r x y))
@@ -2118,20 +3038,17 @@
   (:temporary (:sc unsigned-reg) temp1 temp2)
   (:results (r :scs (unsigned-reg)))
   (:result-types unsigned-num)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 5
     (let* ((*location-context* (unless (eq type 'fixnum)
                                  type))
            (error (generate-error-code vop 'sb-kernel::add-sub-overflow-error
-                                       (make-random-tn :kind :normal
-                                                       :sc (sc-or-lose 'signed-reg)
-                                                       :offset (tn-offset r)))))
+                                       (make-random-tn (sc-or-lose 'signed-reg) (tn-offset r)))))
       (inst asr temp1 x 63)
       (inst asr temp2 y 63)
       (inst adds r x y)
       (inst adc temp1 temp1 temp2)
-      (inst tbnz temp1 0 error))))
+      (inst tbnz* temp1 0 error))))
 
 (define-vop (overflow+unsigned)
   (:translate overflow+)
@@ -2141,7 +3058,6 @@
   (:info type)
   (:results (r :scs (unsigned-reg)))
   (:result-types unsigned-num)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 2
     (let* ((*location-context* (unless (eq type 'fixnum)
@@ -2161,7 +3077,6 @@
   (:results (r :scs (unsigned-reg)))
   (:temporary (:scs (unsigned-reg) :from (:argument 2)) temp)
   (:result-types unsigned-num)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 8
     (let* ((*location-context* (unless (eq type 'fixnum)
@@ -2197,7 +3112,6 @@
   (:info type)
   (:results (r :scs (signed-reg)))
   (:result-types signed-num)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 5
     (let* ((*location-context* (unless (eq type 'fixnum)
@@ -2217,7 +3131,6 @@
   (:info type)
   (:results (r :scs (signed-reg)))
   (:result-types signed-num)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 2
     (let* ((*location-context* (unless (eq type 'fixnum)
@@ -2231,6 +3144,28 @@
           (inst subs r x y))
       (inst b :vs error))))
 
+(define-vop (overflow-fixnum)
+  (:translate overflow-)
+  (:args (x :scs (any-reg))
+         (y :scs (any-reg immediate)))
+  (:arg-types tagged-num tagged-num)
+  (:info type)
+  (:results (r :scs (any-reg)))
+  (:result-types tagged-num)
+  (:vop-var vop)
+  (:generator 1
+    (let* ((*location-context* (unless (eq type 'fixnum)
+                                 type))
+           (error (generate-error-code vop 'sb-kernel::add-sub-overflow-error r)))
+      (if (sc-is y immediate)
+          (let ((y (fixnumize (tn-value y))))
+            (if (and (minusp y)
+                     (/= y #.(fixnumize most-negative-fixnum)))
+                (inst adds r x (add-sub-immediate (- y)))
+                (inst subs r x (add-sub-immediate y))))
+          (inst subs r x y))
+      (inst b :vs error))))
+
 (define-vop (overflow-unsigned)
   (:translate overflow-)
   (:args (x :scs (unsigned-reg))
@@ -2239,7 +3174,6 @@
   (:info type)
   (:results (r :scs (unsigned-reg)))
   (:result-types unsigned-num)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 2
     (let* ((*location-context* (unless (eq type 'fixnum)
@@ -2259,7 +3193,6 @@
   (:info type)
   (:results (r :scs (signed-reg)))
   (:result-types signed-num)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 5
     (let* ((*location-context* (unless (eq type 'fixnum)
@@ -2279,7 +3212,6 @@
   (:info type)
   (:results (r :scs (signed-reg)))
   (:result-types signed-num)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 5
     (let* ((*location-context* (unless (eq type 'fixnum)
@@ -2299,7 +3231,6 @@
   (:info type)
   (:results (r :scs (signed-reg)))
   (:result-types signed-num)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 5
     (let* ((*location-context* (unless (eq type 'fixnum)
@@ -2319,9 +3250,8 @@
   (:info type)
   (:results (r :scs (unsigned-reg)))
   (:result-types unsigned-num)
-  (:policy :fast-safe)
   (:vop-var vop)
-  (:generator 2
+  (:generator 3
     (let* ((*location-context* (unless (eq type 'fixnum)
                                  type))
            (error (generate-error-code vop 'sb-kernel::sub-overflow2-error x y)))
@@ -2338,9 +3268,8 @@
   (:temporary (:scs (unsigned-reg)) temp)
   (:results (r :scs (unsigned-reg)))
   (:result-types unsigned-num)
-  (:policy :fast-safe)
   (:vop-var vop)
-  (:generator 3
+  (:generator 4
     (let* ((*location-context* (unless (eq type 'fixnum)
                                  type))
            (error (generate-error-code vop 'sb-kernel::sub-overflow2-error x y)))
@@ -2359,7 +3288,6 @@
   (:results (r :scs (unsigned-reg)))
   (:temporary (:scs (unsigned-reg) :from (:argument 2)) temp)
   (:result-types unsigned-num)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 7
     (let* ((*location-context* (unless (eq type 'fixnum)
@@ -2395,7 +3323,6 @@
   (:info type)
   (:results (r :scs (signed-reg)))
   (:result-types signed-num)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 2
     (let* ((*location-context* (unless (eq type 'fixnum)
@@ -2411,7 +3338,6 @@
   (:info type)
   (:results (r :scs (unsigned-reg)))
   (:result-types unsigned-num)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 2
     (let* ((*location-context* (unless (eq type 'fixnum)
@@ -2427,9 +3353,8 @@
   (:info type)
   (:results (r :scs (signed-reg)))
   (:result-types signed-num)
-  (:policy :fast-safe)
   (:vop-var vop)
-  (:generator 2
+  (:generator 3
     (let* ((*location-context* (unless (eq type 'fixnum)
                                  type))
            (error (generate-error-code vop 'sb-kernel::negate-overflow-error x)))
@@ -2445,7 +3370,6 @@
   (:info type)
   (:results (r :scs (unsigned-reg)))
   (:result-types unsigned-num)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 2
     (let* ((*location-context* (unless (eq type 'fixnum)
@@ -2454,6 +3378,42 @@
       (inst cmp x 1)
       (inst b :ge error)
       (inst neg r x))))
+
+(define-vop (overflow-negate-t)
+  (:translate overflow-negate)
+  (:args (x :scs (any-reg descriptor-reg)))
+  (:arg-types  (:or t tagged-num))
+  (:arg-refs x-ref)
+  (:info type)
+  (:results (r :scs (any-reg) :from :load))
+  (:result-types tagged-num)
+  (:vop-var vop)
+  (:check-type x)
+  (:generator 10
+    (let* ((*location-context* (unless (eq type 'fixnum)
+                                 type))
+           (error (generate-error-code vop 'sb-kernel::negate-overflow-error x))
+           (signed (types-equal-or-intersect (specifier-type type)
+                                             ;; Only one sb64 value can negate into a fixnum
+                                             (specifier-type `(eql ,most-negative-fixnum)))))
+      (when signed
+        (assemble (:elsewhere)
+          start
+          (setf signed start)
+          (unless (fixnum-or-other-pointer-tn-ref-p x-ref t)
+            (test-type x tmp-tn error t (other-pointer-lowtag) :value-tn-ref x-ref))
+          (loadw tmp-tn x 0 other-pointer-lowtag)
+          (inst cmp tmp-tn (bignum-header-for-length 1))
+          (inst b :ne ERROR)
+          (loadw tmp-tn x bignum-digits-offset other-pointer-lowtag)
+          (inst mov r (fixnumize most-negative-fixnum))
+          (inst cmp tmp-tn (lsr r 1))
+          (inst b :ne error)
+          (inst b DONE)))
+      (inst tbnz* x 0 (or signed error))
+      (inst negs r x)
+      (inst b :vs error))
+    DONE))
 
 (define-vop (overflow-ash-signed)
   (:translate overflow-ash)
@@ -2464,8 +3424,9 @@
   (:info type)
   (:results (r :scs (signed-reg) :from :load))
   (:result-types signed-num)
-  (:policy :fast-safe)
   (:vop-var vop)
+  (:variant-vars type-check)
+  (:variant nil)
   (:generator 4
     (let* ((*location-context* (unless (eq type 'fixnum)
                                  type))
@@ -2478,17 +3439,18 @@
                             nil)
                            (t
                             (setf amount-error
-                                  (make-random-tn :kind :normal
-                                                  :sc (sc-or-lose (if (typep amount 'word)
-                                                                      'unsigned-reg
-                                                                      'signed-reg))
-                                                  :offset (tn-offset tmp-tn)))
+                                  (make-random-tn (sc-or-lose (if (typep amount 'word)
+                                                                  'unsigned-reg
+                                                                  'signed-reg))
+                                                  (tn-offset tmp-tn)))
 
                             (lambda ()
                               (load-immediate-word amount-error amount)))))
                    vop 'sb-kernel::ash-overflow2-error number amount-error))
            (fits (csubtypep (tn-ref-type amount-ref)
                             (specifier-type `(integer -63 63)))))
+      (when type-check
+        (inst tbnz* number 0 error))
       (cond ((numberp amount)
              (cond ((minusp amount)
                     (setf amount (min (- amount) 63))
@@ -2536,8 +3498,6 @@
              (inst b :ne error))))
     done))
 
-
-
 (define-vop (overflow-ash-unsigned)
   (:translate overflow-ash)
   (:args (number :scs (unsigned-reg))
@@ -2547,7 +3507,6 @@
   (:info type)
   (:results (r :scs (unsigned-reg) :from :load))
   (:result-types unsigned-num)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:variant-vars signed fixnum)
   (:generator 3
@@ -2562,11 +3521,10 @@
                             nil)
                            (t
                             (setf amount-error
-                                  (make-random-tn :kind :normal
-                                                  :sc (sc-or-lose (if (typep amount 'word)
-                                                                      'unsigned-reg
-                                                                      'signed-reg))
-                                                  :offset (tn-offset tmp-tn)))
+                                  (make-random-tn (sc-or-lose (if (typep amount 'word)
+                                                                  'unsigned-reg
+                                                                  'signed-reg))
+                                                  (tn-offset tmp-tn)))
 
                             (lambda ()
                               (load-immediate-word amount-error amount)))))
@@ -2574,7 +3532,7 @@
            (fits (csubtypep (tn-ref-type amount-ref)
                             (specifier-type `(integer -63 63)))))
       (when signed
-        (inst tbnz number 63 error))
+        (inst tbnz* number 63 error))
       (cond ((numberp amount)
              (cond ((< amount -63)
                     (inst mov r 0))
@@ -2655,69 +3613,122 @@
   (:variant t nil)
   (:variant-cost 4))
 
+(define-vop (overflow-ash-t overflow-ash-fixnum)
+  (:args (number :scs (any-reg descriptor-reg))
+         (amount :scs (unsigned-reg signed-reg immediate)))
+  (:arg-types (:or t tagged-num) unsigned-num)
+  (:variant t)
+  (:variant-cost 10)
+  (:check-type number))
+
 (define-vop (overflow+t)
   (:translate overflow+)
   (:args (x :scs (any-reg descriptor-reg))
-         (y :scs (any-reg signed-reg)))
+         (y :scs (any-reg signed-reg
+                          (immediate
+                           (typep (tn-value tn) '(and sc-offset
+                                                  (satisfies fixnum-add-sub-immediate-p)))))))
   (:arg-types (:or t tagged-num) tagged-num)
   (:arg-refs x-ref)
   (:info type)
   (:results (r :scs (any-reg) :from :load))
   (:result-types tagged-num)
-  (:policy :fast-safe)
   (:vop-var vop)
+  (:variant-vars op error)
+  (:variant 'adds 'sb-kernel::add-overflow2-error)
+  (:check-type x)
   (:generator 2
-    (let* ((*location-context* (unless (eq type 'fixnum)
+    (let* ((signed-p (and (typep type '(cons (eql :signed)))
+                          (pop type)))
+           (*location-context* (unless (eq type 'fixnum)
                                  type))
-           (error (generate-error-code vop 'sb-kernel::add-overflow2-error x y)))
-      (unless (csubtypep (tn-ref-type x-ref) (specifier-type 'fixnum))
-        (inst tbnz x 0 error))
-      (inst adds r x (if (sc-is y any-reg)
-                         y
-                         (lsl y n-fixnum-tag-bits)))
-      (inst b :vs error))))
+           (error (generate-error-code vop error x y)))
+      (if signed-p
+          (let (signed)
+            (assemble (:elsewhere)
+              start
+              (setf signed start)
+              (unless (fixnum-or-other-pointer-tn-ref-p x-ref t)
+                (test-type x tmp-tn error t (other-pointer-lowtag) :value-tn-ref x-ref))
+              (loadw tmp-tn x 0 other-pointer-lowtag)
+              (inst cmp tmp-tn (bignum-header-for-length 1))
+              (inst b :ne ERROR)
+              (loadw tmp-tn x bignum-digits-offset other-pointer-lowtag)
+              (inst* op tmp-tn tmp-tn (sc-case y
+                                        (any-reg (asr y n-fixnum-tag-bits))
+                                        (immediate (tn-value y))
+                                        (t
+                                         y)))
+              (inst b :vs ERROR)
+              (inst adds r tmp-tn tmp-tn)
+              (inst b :vs ERROR)
+              (inst b DONE))
 
-(define-vop (overflow-t)
-  (:translate overflow-)
-  (:args (x :scs (any-reg descriptor-reg))
-         (y :scs (any-reg signed-reg)))
-  (:arg-types (:or t tagged-num) tagged-num)
-  (:arg-refs x-ref)
-  (:info type)
-  (:results (r :scs (any-reg) :from :load))
-  (:result-types tagged-num)
-  (:policy :fast-safe)
-  (:vop-var vop)
-  (:generator 2
-    (let* ((*location-context* (unless (eq type 'fixnum)
-                                 type))
-           (error (generate-error-code vop 'sb-kernel::sub-overflow2-error x y)))
-      (unless (csubtypep (tn-ref-type x-ref) (specifier-type 'fixnum))
-        (inst tbnz x 0 error))
-      (inst subs r x (if (sc-is y any-reg)
-                         y
-                         (lsl y n-fixnum-tag-bits)))
-      (inst b :vs error))))
+            (inst tbnz* x 0 signed)
+            (inst* op r x (sc-case y
+                            (any-reg y)
+                            (immediate
+                             (fixnumize (tn-value y)))
+                            (t
+                             (lsl y n-fixnum-tag-bits))))
+            (inst b :vs error))
+          (progn
+            (unless (csubtypep (tn-ref-type x-ref) (specifier-type 'fixnum))
+              (inst tbnz* x 0 error))
+            (inst* op r x (sc-case y
+                            (any-reg y)
+                            (immediate
+                             (fixnumize (tn-value y)))
+                            (t
+                             (lsl y n-fixnum-tag-bits))))
+            (inst b :vs error))))
+    DONE))
 
-(define-vop (overflow-t-y)
+(define-vop (overflow-t overflow+t)
   (:translate overflow-)
+  (:variant 'subs 'sb-kernel::sub-overflow2-error))
+
+(define-vop (overflow-t-y overflow-t)
   (:args (x :scs (any-reg))
          (y :scs (any-reg descriptor-reg)))
   (:arg-types tagged-num (:or t tagged-num))
+  (:temporary (:scs (unsigned-reg) :unused-if (atom type)) temp)
   (:arg-refs nil y-ref)
-  (:info type)
-  (:results (r :scs (any-reg) :from :load))
-  (:result-types tagged-num)
-  (:policy :fast-safe)
-  (:vop-var vop)
+  (:ignore op error)
+  (:check-type y)
   (:generator 2
-    (let* ((*location-context* (unless (eq type 'fixnum)
+    (let* ((signed-p (and (typep type '(cons (eql :signed)))
+                          (pop type)))
+           (*location-context* (unless (eq type 'fixnum)
                                  type))
            (error (generate-error-code vop 'sb-kernel::sub-overflow2-error x y)))
-      (unless (csubtypep (tn-ref-type y-ref) (specifier-type 'fixnum))
-        (inst tbnz y 0 error))
-      (inst subs r x y)
-      (inst b :vs error))))
+      (if signed-p
+          (let* (signed)
+            (assemble (:elsewhere)
+              start
+              (setf signed start)
+              (unless (fixnum-or-other-pointer-tn-ref-p y-ref t)
+                (test-type y tmp-tn error t (other-pointer-lowtag) :value-tn-ref y-ref))
+              (loadw tmp-tn y 0 other-pointer-lowtag)
+              (inst cmp tmp-tn (bignum-header-for-length 1))
+              (inst b :ne ERROR)
+              (loadw tmp-tn y bignum-digits-offset other-pointer-lowtag)
+              (inst asr temp x n-fixnum-tag-bits)
+              (inst subs tmp-tn temp tmp-tn)
+              (inst b :vs ERROR)
+              (inst adds r tmp-tn tmp-tn)
+              (inst b :vs ERROR)
+              (inst b DONE))
+
+            (inst tbnz* y 0 signed)
+            (inst subs r x y)
+            (inst b :vs error))
+          (progn
+            (unless (csubtypep (tn-ref-type y-ref) (specifier-type 'fixnum))
+              (inst tbnz* y 0 error))
+            (inst subs r x y)
+            (inst b :vs error))))
+    DONE))
 
 (define-vop (overflow*t)
   (:translate overflow*)
@@ -2734,8 +3745,8 @@
               temp)
   (:results (r :scs (any-reg) :from :load))
   (:result-types tagged-num)
-  (:policy :fast-safe)
   (:vop-var vop)
+  (:check-type x)
   (:generator 2
     (let* ((*location-context* (unless (eq type 'fixnum)
                                  type))
@@ -2756,7 +3767,7 @@
                                         vop
                                         'sb-kernel::mul-overflow2-error x y)))
       (unless (csubtypep (tn-ref-type x-ref) (specifier-type 'fixnum))
-        (inst tbnz x 0 error))
+        (inst tbnz* x 0 error))
       (cond ((eql shift 0)
              (move r x))
             (shift
@@ -2791,7 +3802,6 @@
 
 (define-vop ()
   (:translate fastrem-32)
-  (:policy :fast-safe)
   (:args (dividend :scs (unsigned-reg))
          (c :scs (unsigned-reg))
          (divisor :scs (unsigned-reg)))
@@ -2805,7 +3815,6 @@
     (inst lsr remainder temp 32))) ; take the high 32 bits
 (define-vop ()
   (:translate fastrem-64)
-  (:policy :fast-safe)
   (:args (dividend :scs (unsigned-reg))
          (c :scs (unsigned-reg))
          (divisor :scs (unsigned-reg)))
@@ -2840,7 +3849,6 @@
                                       temp)
                           (:conditional :ls)
                           (:vop-var vop)
-                          (:policy :fast-safe)
                           (:generator 2
                             (aver (>= hi lo))
                             (let ((lo (+ lo ,@(and excl-low
@@ -2909,7 +3917,6 @@
                           (:arg-refs lo-ref nil hi-ref)
                           (:conditional ,(if excl-high :lt :le))
                           (:vop-var vop)
-                          (:policy :fast-safe)
                           (:generator 4
                             (flet ((imm (i &optional (ccmp t))
                                      (let ((i (if (and (tn-p i)
@@ -2985,7 +3992,6 @@
                                 temp)
                     (:conditional :ls)
                     (:vop-var vop)
-                    (:policy :fast-safe)
                     (:generator 5
                       (let* ((orig-lo (+ lo ,@(and excl-low
                                                    `(1))))
@@ -3022,68 +4028,70 @@
                                                     branch-label
                                                     (sb-c::next-vop-label branch)))))
                             (cond
-                                  ((> lo hi)
-                                   (inst cmp null-tn 0))
-                                  ((= lo hi)
-                                   (change-vop-flags vop '(:eq))
-                                   (inst cmp x (add-sub-immediate lo)))
-                                  ((= hi ,(fixnumize -1))
-                                   (change-vop-flags vop '(:hs))
-                                   (cond (tbz-label
-                                          (inst tbnz* x 0 tbz-label)
-                                          (inst cmn x (add-sub-immediate (- lo))))
-                                         (t
-                                          (inst tst x fixnum-tag-mask)
-                                          (inst ccmn x (ccmp-immediate (- lo)) :eq))))
-                                  ((eq lo ,(fixnumize most-positive-fixnum))
-                                   (change-vop-flags vop '(:le))
-                                   (cond (tbz-label
-                                          (inst tbnz* x 0 tbz-label)
-                                          (inst cmp x (add-sub-immediate hi)))
-                                         (t
-                                          (inst tst x fixnum-tag-mask)
-                                          (inst ccmp x (ccmp-immediate hi) :eq))))
-                                  ((= hi ,(fixnumize most-positive-fixnum))
-                                   (change-vop-flags vop '(:ge))
-                                   (cond (tbz-label
-                                          (inst tbnz* x 0 tbz-label)
-                                          (inst cmp x (add-sub-immediate lo)))
-                                         (t
-                                          (inst tst x fixnum-tag-mask)
-                                          (inst ccmp x (ccmp-immediate lo) :eq #b1000))))
-                                  ((and (> lo 0)
-                                        (= (logcount (+ hi (fixnumize 1))) 1))
-                                   (inst tst x (lognot hi))
-                                   (change-vop-flags vop '(:hs))
-                                   (inst ccmp x (ccmp-immediate lo) :eq))
-                                  (t
-                                   (if (zerop lo)
-                                       (setf temp x)
-                                       (if (plusp lo)
-                                           (inst sub temp x (add-sub-immediate lo))
-                                           (inst add temp x (add-sub-immediate (abs lo)))))
-                                   (let* ((diff (- hi lo))
-                                          (loaded diff))
-                                     (cond ((= (logcount (+ diff (fixnumize 1))) 1)
-                                            (change-vop-flags vop '(:eq))
-                                            (inst tst temp (lognot diff)))
-                                           (t
-                                            (unless (add-sub-immediate-p diff)
-                                              (if (load-immediate-word tmp-tn (+ diff (fixnumize 1)) t)
-                                                  (change-vop-flags vop '(:lo))
-                                                  (load-immediate-word tmp-tn diff))
-                                              (setf loaded tmp-tn))
-                                            (cond
-                                              ((< diff lowest-bignum-address)
-                                               (inst cmp temp loaded))
-                                              (tbz-label
-                                               (inst tbnz* x 0 (if branch-not
-                                                                   branch-label
-                                                                   (sb-c::next-vop-label branch)))
-                                               (inst cmp temp loaded))
-                                              (t
-                                               (inst tst x fixnum-tag-mask)
-                                               (inst ccmp temp (ccmp-immediate loaded) :eq #b10)))))))))))))
+                              ((> lo hi)
+                               (inst cmp null-tn 0))
+                              ((= lo hi)
+                               (change-vop-flags vop '(:eq))
+                               (inst cmp x (add-sub-immediate lo)))
+                              ((= hi ,(fixnumize -1))
+                               (change-vop-flags vop '(:hs))
+                               (cond (tbz-label
+                                      (inst tbnz* x 0 tbz-label)
+                                      (inst cmn x (add-sub-immediate (- lo))))
+                                     (t
+                                      (inst tst x fixnum-tag-mask)
+                                      (inst ccmn x (ccmp-immediate (- lo)) :eq))))
+                              ((eq lo ,(fixnumize most-negative-fixnum))
+                               (change-vop-flags vop '(:le))
+                               (cond (tbz-label
+                                      (inst tbnz* x 0 tbz-label)
+                                      (inst cmp x (add-sub-immediate hi)))
+                                     (t
+                                      (inst tst x fixnum-tag-mask)
+                                      (inst ccmp x (ccmp-immediate hi) :eq))))
+                              ((and (/= lo 0)
+                                    (= hi ,(fixnumize most-positive-fixnum)))
+                               (change-vop-flags vop '(:ge))
+                               (cond (tbz-label
+                                      (inst tbnz* x 0 tbz-label)
+                                      (inst cmp x (add-sub-immediate lo)))
+                                     (t
+                                      (inst tst x fixnum-tag-mask)
+                                      (inst ccmp x (ccmp-immediate lo) :eq #b1000))))
+                              ((and (> lo 0)
+                                    (= (logcount (+ hi (fixnumize 1))) 1))
+                               (inst tst x (lognot hi))
+                               (change-vop-flags vop '(:hs))
+                               (inst ccmp x (ccmp-immediate lo) :eq))
+                              (t
+                               (if (zerop lo)
+                                   (setf temp x)
+                                   (if (plusp lo)
+                                       (inst sub temp x (add-sub-immediate lo))
+                                       (inst add temp x (add-sub-immediate (abs lo)))))
+                               (let* ((diff (- hi lo))
+                                      (loaded diff))
+                                 (cond ((= (logcount (+ diff (fixnumize 1))) 1)
+                                        (change-vop-flags vop '(:eq))
+                                        (inst tst temp (lognot diff)))
+                                       (t
+                                        (unless (add-sub-immediate-p diff)
+                                          (if (load-immediate-word tmp-tn (+ diff (fixnumize 1)) t)
+                                              (change-vop-flags vop '(:lo))
+                                              (load-immediate-word tmp-tn diff))
+                                          (setf loaded tmp-tn))
+                                        (cond
+                                          ((and (< -1 lo lowest-bignum-address)
+                                                (< -1 hi lowest-bignum-address))
+                                           (inst cmp temp loaded))
+                                          (tbz-label
+                                           (inst tbnz* x 0 (if branch-not
+                                                               branch-label
+                                                               (sb-c::next-vop-label branch)))
+                                           (inst cmp temp loaded))
+                                          (t
+                                           (inst tst x fixnum-tag-mask)
+                                           (inst ccmp temp (ccmp-immediate loaded) :eq #b10)))))))))))))
 
                   (define-vop (,(symbolicate name '-integer))
                     (:translate ,name)
@@ -3098,7 +4106,6 @@
                                        :lt
                                        :le))
                     (:vop-var vop)
-                    (:policy :fast-safe)
                     (:generator 6
                       (labels ((imm (x)
                                  (if (sc-is x immediate)
@@ -3109,7 +4116,18 @@
                                      (inst ccmn x (ccmp-immediate (- c)) cond flags)
                                      (inst ccmp x (ccmp-immediate c) cond flags))))
                         (inst tst x fixnum-tag-mask)
-                        (cond ((and (sc-is lo immediate)
+                        (cond ,@(unless excl-high
+                                  `(((and (sc-is hi immediate)
+                                          (= (tn-value hi) most-positive-fixnum))
+                                     (change-vop-flags vop '(,(if excl-low
+                                                                  :gt
+                                                                  :ge)))
+                                     (ccmp (imm lo) :eq #b1))))
+                              ,@(unless excl-low
+                                  `(((and (sc-is lo immediate)
+                                          (= (tn-value lo) most-negative-fixnum))
+                                     (ccmp (imm hi) :eq #b10))))
+                              ((and (sc-is lo immediate)
                                     (csubtypep (tn-ref-type hi-ref)
                                                (specifier-type 'unsigned-byte))
                                     (eql (tn-value lo)
@@ -3129,17 +4147,95 @@
   (def range<<= t nil)
   (def range<=< nil t)
 
-  (def check-range<= nil nil t))
-
+  (def check-range<= nil nil t)
+  (def check-range<<= t nil t)
+  (def check-range<=< nil t t))
 
 (define-vop (signed-multiply-low-high)
-  (:policy :fast-safe)
-  (:args (x :scs (any-reg))
-         (y :scs (any-reg)))
+  (:args (x :scs (any-reg) :to (:result 1))
+         (y :scs (any-reg) :to (:result 1)))
   (:arg-types tagged-num tagged-num)
   (:results (lo :scs (unsigned-reg))
             (hi :scs (signed-reg)))
   (:result-types unsigned-num signed-num)
   (:generator 2
-    (inst smulh hi x y)
-    (inst mul lo x y)))
+    (inst mul lo x y)
+    (inst smulh hi x y)))
+
+(define-vop ()
+  (:translate rotate-right-word)
+  (:args (integer :scs (unsigned-reg) :target result))
+  (:info count)
+  (:arg-types unsigned-num (:constant (integer 1 63)))
+  (:results (result :scs (unsigned-reg)))
+  (:result-types unsigned-num)
+  (:generator 5
+    (inst ror result integer count)))
+
+(define-vop ()
+  (:translate ash-right-two-words)
+  (:args (a :scs (unsigned-reg))
+         (b :scs (unsigned-reg)))
+  (:info count)
+  (:arg-types unsigned-num unsigned-num (:constant (mod 64)))
+  (:results (result :scs (unsigned-reg)))
+  (:result-types unsigned-num)
+  (:generator 1
+    (inst extr result a b count)))
+
+(define-vop (ash-right-two-words-variable)
+  (:translate ash-right-two-words)
+  (:args (a :scs (unsigned-reg))
+         (b :scs (unsigned-reg))
+         (count :scs (unsigned-reg)))
+  (:arg-types unsigned-num unsigned-num unsigned-num)
+  (:results (result :scs (unsigned-reg)))
+  (:result-types unsigned-num)
+  (:generator 2
+    (inst mvn tmp-tn count)
+    (inst lslv tmp-tn a tmp-tn)
+    (inst lsrv result b count)
+    (inst orr result result (lsl tmp-tn 1))))
+
+(define-vop ()
+  (:translate reverse-bits-64)
+  (:args (arg :scs (unsigned-reg)))
+  (:arg-types unsigned-num)
+  (:results (res :scs (unsigned-reg)))
+  (:result-types unsigned-num)
+  (:generator 1
+    (inst rbit res arg)))
+
+(deftransform abs ((x) ((signed-word) signed-word) * :vop t)
+  t)
+
+(define-vop (abs)
+  (:translate abs)
+  (:args (x :scs (signed-reg)))
+  (:arg-types signed-num)
+  (:results (res :scs (signed-reg)))
+  (:result-types signed-num)
+  (:generator 2
+    (inst cmp x 0)
+    (inst csneg res x x :pl)))
+
+(define-vop (abs-fixnum abs)
+  (:args (x :scs (any-reg)))
+  (:arg-types tagged-num)
+  (:results (res :scs (any-reg)))
+  (:result-types tagged-num)
+  (:variant-cost 1))
+
+;;; Doesn't work well with comparisons, require-gengc-barrier-p
+#+nil
+(define-vop (abs-fixnum)
+  (:translate abs)
+  (:args (x :scs (any-reg) :to :save))
+  (:arg-types tagged-num)
+  (:results (res :scs (any-reg descriptor-reg)))
+  (:vop-var vop)
+  (:generator 3
+    (inst negs res x)
+    (inst csel res x res :lt)
+    (load-constant vop (emit-constant (1+ most-positive-fixnum)) tmp-tn)
+    (inst csel res res tmp-tn :vc)))

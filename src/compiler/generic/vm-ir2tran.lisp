@@ -47,7 +47,7 @@
 
 (defoptimizer ir2-convert-setter ((object value) node block name offset lowtag)
   (let ((value-tn (lvar-tn node block value)))
-    (vop set-slot node block (lvar-tn node block object) value-tn
+    (vop set-slot node block (lvar-tn node block object) (:lvar value value-tn)
          name offset lowtag)
     (move-lvar-result node block (list value-tn) (node-lvar node))))
 
@@ -67,8 +67,8 @@
          (res (first locs)))
     (vop compare-and-swap-slot node block
          (lvar-tn node block object)
-         (lvar-tn node block old)
-         (lvar-tn node block new)
+         (:lvar old (lvar-tn node block old))
+         (:lvar new (lvar-tn node block new))
          name offset lowtag
          res)
     (move-lvar-result node block locs lvar)))
@@ -322,22 +322,6 @@
      sb-vm:other-pointer-lowtag
      (loop for i from 1 to n-args collect `(:arg . ,i)))))
 
-;;; :SET-TRANS (in objdef.lisp !DEFINE-PRIMITIVE-OBJECT) doesn't quite
-;;; cut it for symbols, where under certain compilation options
-;;; (e.g. #+SB-THREAD) we have to do something complicated, rather
-;;; than simply set the slot.  So we build the IR2 converting function
-;;; by hand.  -- CSR, 2003-05-08
-(let ((fun-info (fun-info-or-lose '%set-symbol-value)))
-  (setf (fun-info-ir2-convert fun-info)
-        (lambda (node block)
-          (let ((args (basic-combination-args node)))
-            (destructuring-bind (symbol value) args
-              (let ((value-tn (lvar-tn node block value)))
-                (vop set node block
-                     (lvar-tn node block symbol) value-tn)
-                (move-lvar-result
-                 node block (list value-tn) (node-lvar node))))))))
-
 ;;; Stack allocation optimizers per platform support
 (defoptimizer (make-array-header* stack-allocate-result) ((&rest args))
   t)
@@ -353,8 +337,8 @@
            '#.(list (sb-vm:saetp-typecode (find-saetp 't))
                     (sb-vm:saetp-typecode (find-saetp 'fixnum))))))
 (defoptimizer (allocate-vector ltn-annotate)
-    ((#+ubsan poisoned type length words) call ltn-policy)
-  (vectorish-ltn-annotate-helper call ltn-policy
+    ((#+ubsan poisoned type length words) call)
+  (vectorish-ltn-annotate-helper call
                                  (if (sb-c:msan-unpoison sb-c:*compilation*)
                                      'sb-vm::allocate-vector-on-stack+msan-unpoison
                                      'sb-vm::allocate-vector-on-stack)
@@ -374,7 +358,7 @@
                                `(integer 0 ,(- (/ +backend-page-bytes+ sb-vm:n-word-bytes)
                                                sb-vm:vector-data-offset))))))))
 
-(defun vectorish-ltn-annotate-helper (call ltn-policy dx-template not-dx-template)
+(defun vectorish-ltn-annotate-helper (call dx-template not-dx-template)
   (let* ((args (basic-combination-args call))
          (template-name (if (node-stack-allocate-p call)
                             dx-template
@@ -383,7 +367,7 @@
     (dolist (arg args)
       (setf (lvar-info arg)
             (make-ir2-lvar (primitive-type (lvar-type arg)))))
-    (aver (is-ok-template-use template call (ltn-policy-safe-p ltn-policy)))
+    (aver (is-ok-template-use template call))
     (setf (basic-combination-info call) template)
     (setf (node-tail-p call) nil)
     (dolist (arg args)
@@ -400,7 +384,9 @@
 
 ;;; ...conses
 (defoptimizer (cons stack-allocate-result) ((&rest args))
-  t)
+  (bug "Shouldn't get here")) ; due to source-transform of cons -> list*
+(when-vop-existsp (:translate acons)
+  (defoptimizer (acons stack-allocate-result) ((&rest args)) t))
 (defoptimizer (%make-complex stack-allocate-result) ((&rest args))
   t)
 
@@ -412,8 +398,8 @@
 (progn
   (defoptimizer (%make-list stack-allocate-result) ((length element) node)
     t)
-  (defoptimizer (%make-list ltn-annotate) ((length element) call ltn-policy)
-    (vectorish-ltn-annotate-helper call ltn-policy
+  (defoptimizer (%make-list ltn-annotate) ((length element) call)
+    (vectorish-ltn-annotate-helper call
                                    'sb-vm::allocate-list-on-stack
                                    'sb-vm::allocate-list-on-heap)))
 
@@ -438,10 +424,13 @@
   (let* ((writer (producer-vop (vop-args vop)))
          ;; Take the last of the info arguments
          ;; in case WORDS is also an info argument.
+         (last (car (last (vop-codegen-info vop))))
          (value
-          (the (or sb-vm:word
-                   (member :trap :unbound :safe-default :unsafe-default))
-               (car (last (vop-codegen-info vop)))))
+          (if last
+              (the (or sb-vm:word
+                       (member :trap :unbound :safe-default :unsafe-default))
+                   last)
+              (return-from elide-zero-fill))) ; :INITIAL-ELEMENT NIL
          (elidep
           (ecase (vop-name writer)
             (sb-vm::allocate-vector-on-heap
@@ -490,7 +479,6 @@
   (:translate touch-object)
   (:args (object))
   (:ignore object)
-  (:policy :fast-safe)
   (:arg-types t)
   (:generator 0))
 
@@ -500,7 +488,6 @@
   (:args (object :scs (descriptor-reg any-reg sap-reg
                        signed-reg unsigned-reg)
                  :target res))
-  (:policy :fast-safe)
   (:results (res :scs (descriptor-reg)))
   (:generator 0
     (move res object)))
@@ -511,9 +498,20 @@
 #+(or arm mips ppc sparc)
 (define-vop (+-modfx)
   (:translate +-modfx)
-  (:policy :fast-safe)
   (:args (x :scs (any-reg)) (y :scs (any-reg)))
   (:arg-types tagged-num tagged-num)
   (:results (res :scs (any-reg)))
   (:result-types fixnum)
   (:generator 1 (inst #+mips addu #-mips add res x y)))
+
+;;; This vop is safe even if the user calls ALIEN-SAP by hand - the compiler will assert
+;;; the arg to be of type SB-ALIEN-INTERNALS:ALIEN-VALUE (unless checking is dsabled).
+;;; *** produces a bad build on ppc and ppc64 - why? ***
+#+(or arm64 loongarch64 riscv x86 x86-64)
+(define-vop (alien-sap)
+  (:translate alien-sap)
+  (:args (x :scs (descriptor-reg)))
+  (:results (r :scs (descriptor-reg)))
+  (:generator 1
+   (loadw r x (+ (get-dsd-index alien-value sb-kernel::sap) instance-slots-offset)
+          instance-pointer-lowtag)))

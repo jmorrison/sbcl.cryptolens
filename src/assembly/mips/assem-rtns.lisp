@@ -15,7 +15,7 @@
      (:temp lra descriptor-reg lra-offset)
 
      ;; These are just needed to facilitate the transfer
-     (:temp lip interior-reg lip-offset)
+     (:temp lip any-reg lip-offset)
      (:temp count any-reg nl2-offset)
      (:temp dst any-reg nl3-offset)
      (:temp temp descriptor-reg l0-offset)
@@ -106,7 +106,7 @@
      (:temp temp descriptor-reg l0-offset)
 
      ;; Needed for the jump
-     (:temp lip interior-reg lip-offset)
+     (:temp lip any-reg lip-offset)
 
      ;; These are needed so we can get at the register args.
      (:temp a0 descriptor-reg a0-offset)
@@ -155,12 +155,11 @@
 (define-assembly-routine
     (unwind
      (:return-style :none)
-     (:translate %unwind)
-     (:policy :fast-safe))
+     (:translate %unwind))
     ((:arg block (any-reg descriptor-reg) a0-offset)
      (:arg start (any-reg descriptor-reg) ocfp-offset)
      (:arg count (any-reg descriptor-reg) nargs-offset)
-     (:temp lip interior-reg lip-offset)
+     (:temp lip any-reg lip-offset)
      (:temp lra descriptor-reg lra-offset)
      (:temp cur-uwp any-reg nl0-offset)
      (:temp next-uwp any-reg nl1-offset)
@@ -182,7 +181,7 @@
   (loadw cfp-tn cur-uwp unwind-block-cfp-slot)
   (loadw code-tn cur-uwp unwind-block-code-slot)
   (loadw lra cur-uwp unwind-block-entry-pc-slot)
-  (lisp-return lra lip :frob-code nil)
+  (lisp-return lra lip)
 
   DO-UWP
   (loadw next-uwp cur-uwp unwind-block-uwp-slot)
@@ -192,7 +191,7 @@
 (define-assembly-routine
     (throw
      (:return-style :none))
-    ((:arg target descriptor-reg a0-offset)
+    ((:arg target (descriptor-reg any-reg) a0-offset)
      (:arg start any-reg ocfp-offset)
      (:arg count any-reg nargs-offset)
      (:temp catch any-reg a1-offset)

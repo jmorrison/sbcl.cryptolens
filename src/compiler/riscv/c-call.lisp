@@ -33,9 +33,7 @@
   #'equal)
 
 (defun make-reg-tn (offset &optional (sc 'any-reg))
-  (make-random-tn :kind :normal
-                  :sc (sc-or-lose sc)
-                  :offset offset))
+  (make-random-tn (sc-or-lose sc) offset))
 
 (defenum (:start 10)
   ca0-offset
@@ -78,18 +76,35 @@
 
 (defun register-args-offset (index) (+ foreign-register-arg-start index))
 
-(macrolet ((def (name index-accessor)
-             `(defun ,name (state prim-type reg-sc stack-sc)
-                (let ((index (,index-accessor state)))
-                  (cond ((< index n-foreign-register-args)
-                         (setf (,index-accessor state) (1+ index))
-                         (make-wired-tn* prim-type reg-sc (register-args-offset index)))
-                        (t
-                         (let ((frame-size (arg-state-stack-frame-size state)))
-                           (setf (arg-state-stack-frame-size state) (1+ frame-size))
-                           (make-wired-tn* prim-type stack-sc frame-size))))))))
-  (def int-arg-tn arg-state-int-arg-index)
-  (def float-arg-tn arg-state-float-arg-index))
+(defun int-arg-tn (state prim-type reg-sc stack-sc)
+  (let ((index (arg-state-int-arg-index state)))
+    (cond
+     ((< index n-foreign-register-args)
+      (setf (arg-state-int-arg-index state) (1+ index))
+      (make-wired-tn* prim-type reg-sc (register-args-offset index)))
+     (t
+      (let ((frame-size (arg-state-stack-frame-size state)))
+        (setf (arg-state-stack-frame-size state) (1+ frame-size))
+        (make-wired-tn* prim-type stack-sc frame-size))))))
+
+(defun float-arg-tn (state prim-type reg-sc stack-sc)
+  (let ((index (arg-state-float-arg-index state)))
+    (cond ((< index n-foreign-register-args)
+           (setf (arg-state-float-arg-index state) (1+ index))
+           (make-wired-tn* prim-type reg-sc (register-args-offset index)))
+          ((let ((index (arg-state-int-arg-index state)))
+             (cond
+               ((< index n-foreign-register-args)
+                (setf (arg-state-int-arg-index state) (1+ index))
+                (list
+                 (make-wired-tn* 'signed-byte-64 signed-reg-sc-number (register-args-offset index))
+                 (if (eq prim-type 'single-float)
+                     'single-float-bits
+                     'double-float-bits)))
+               (t
+                (let ((frame-size (arg-state-stack-frame-size state)))
+                  (setf (arg-state-stack-frame-size state) (1+ frame-size))
+                  (make-wired-tn* prim-type stack-sc frame-size)))))))))
 
 (define-alien-type-method (integer :arg-tn) (type state)
   (if (alien-integer-type-signed type)
@@ -138,6 +153,12 @@
               (invoke-alien-type-method :result-tn type state))
             values)))
 
+(define-alien-type-method (integer :naturalize-gen) (type alien)
+  (if (and (not (alien-integer-type-signed type))
+           (= (alien-type-bits type) 32))
+      `(logand ,alien ,(1- (ash 1 (alien-type-bits type))))
+      alien))
+
 (defun make-call-out-tns (type)
   (let ((arg-state (make-arg-state)))
     (collect ((arg-tns))
@@ -152,7 +173,6 @@
 
 (define-vop (foreign-symbol-sap)
   (:translate foreign-symbol-sap)
-  (:policy :fast-safe)
   (:args)
   (:arg-types (:constant simple-string))
   (:info foreign-symbol)
@@ -163,7 +183,6 @@
 
 (define-vop (foreign-symbol-dataref-sap)
   (:translate foreign-symbol-dataref-sap)
-  (:policy :fast-safe)
   (:args)
   (:arg-types (:constant simple-string))
   (:info foreign-symbol)
@@ -208,7 +227,6 @@
 
 (define-vop (dealloc-number-stack-space)
   (:info amount)
-  (:policy :fast-safe)
   (:generator 0
     (unless (zerop amount)
       (let ((delta (logandc2 (+ amount +number-stack-alignment-mask+)

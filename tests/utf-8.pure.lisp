@@ -209,7 +209,12 @@
 (macrolet ((test (inxf expected &environment env)
              `(with-test (:name (,(macroexpand 'name env) ,inxf))
                 (with-open-file (s *test-path* :external-format ',inxf)
-                  (let* ((string (make-string 10000))
+                  (let* ((string (make-string 100000))
+                         (count (read-sequence string s)))
+                    (assert (equal (map 'list 'char-code (subseq string 0 count)) ,expected)))))
+             `(with-test (:name (,(macroexpand 'name env) ,inxf :base-string))
+                (with-open-file (s *test-path* :external-format ',inxf)
+                  (let* ((string (make-string 100000 :element-type 'base-char))
                          (count (read-sequence string s)))
                     (assert (equal (map 'list 'char-code (subseq string 0 count)) ,expected))))))
            (with-test-file ((id bytes) &body body)
@@ -259,14 +264,11 @@
     (tests 516)
     (tests 517)
 
-    (with-test (:name :fd-stream-bytes-per-buffer)
-      (assert (= sb-impl::+bytes-per-buffer+ 8192)))
-
-    (tests 8190)
-    (tests 8191)
-    (tests 8192)
-    (tests 8193)
-    (tests 8194)))
+    (tests #.(- sb-impl::+bytes-per-buffer+ 2))
+    (tests #.(- sb-impl::+bytes-per-buffer+ 1))
+    (tests #.sb-impl::+bytes-per-buffer+)
+    (tests #.(+ sb-impl::+bytes-per-buffer+ 1))
+    (tests #.(+ sb-impl::+bytes-per-buffer+ 3))))
 
 (macrolet ((test (inxf expected &optional (unread-expected expected) &environment env)
              `(progn
@@ -386,6 +388,7 @@
     (loop for x from 78 by 78 below 2048
           do (setf (aref string x) #\Newline))
     (setf (aref string 24) #\LATIN_SMALL_LETTER_E_WITH_ACUTE) ; 2-bytes in UTF-8
+    (setf (aref string 23) #\Nul)
     (with-open-file (s *test-path* :direction :output :external-format :utf-8 :if-exists :supersede)
       (write-sequence string s))
     (with-open-file (s *test-path* :external-format :utf-8)
@@ -407,6 +410,7 @@
   (let ((string (make-string 2048 :initial-element #\x)))
     (loop for x from 78 by 78 below 2048
           do (setf (aref string x) #\Newline))
+    (setf (aref string 23) #\Nul)
     (setf (aref string 24) #\LATIN_SMALL_LETTER_E_WITH_ACUTE) ; 2-bytes in UTF-8
     (with-open-file (s *test-path* :direction :output
                        :external-format '(:utf-8 :newline :crlf) :if-exists :supersede)
@@ -426,3 +430,87 @@
                              else if (= i 24) do (incf pos 2)
                              else do (incf pos 1))))))))
 (delete-file *test-path*)
+
+#+sb-unicode
+(defun random-string (stringlen percent-ascii &aux (unicode (- 100 percent-ascii)))
+  (let ((s (make-string stringlen)))
+    (dotimes (i stringlen s)
+      (setf (char s i)
+            (code-char (if (< (random 100.0) unicode)
+                           (loop (let ((c (max 1 (random char-code-limit))))
+                                   (when (sb-unicode:scalar-p c) (return c))))
+                           (max 1 (random 128))))))))
+
+(with-test (:name :optimized-utf8-decoder
+                  :skipped-on (:not :sb-unicode))
+  ;; some tests need 100% ascii so that it hits the special case for base-string
+  (dolist (percent-ascii '(100 50 10))
+    (dotimes (i 1000)
+      (let* ((string (random-string (random 1000) percent-ascii))
+             (octets (string-to-octets string :null-terminate t))
+             (readback1
+              (sb-ext:octets-to-string octets :end (1- (length octets))))
+             (readback2
+              (sb-sys:with-pinned-objects (octets)
+                (sb-unicode:utf8-decode-from-sap (sb-sys:vector-sap octets))))
+             (readback3
+              ;; doesn't take END or a displaced string. It could, but if you need
+              ;; such capability, the SAP interface will do.
+              (sb-unicode:utf8-decode-from-octets
+               (subseq octets 0 (1- (length octets))))))
+        (when (= percent-ascii 100)
+          (assert (not (sb-kernel:simple-base-string-p readback1)))
+          (assert (sb-kernel:simple-base-string-p readback2))
+          (assert (sb-kernel:simple-base-string-p readback3)))
+        (assert (string= string readback1))
+        (assert (string= string readback2))
+        (assert (string= string readback3))))))
+
+#+sb-unicode
+(with-test (:name :character-string-utf8-length)
+  (flet ((test (chars expected-length &optional expected-ascii-p)
+           (let ((string (map 'string #'code-char chars)))
+             (multiple-value-bind (length ascii-p)
+                 (sb-impl::character-string-utf8-length string)
+               (unless (and (eql expected-length length)
+                            (eql expected-ascii-p (and ascii-p t)))
+                 (error "(sb-impl::character-string-utf8-length ~a) => ~a, ~a; but ~a, ~a expected"
+                        string length ascii-p
+                        expected-length expected-ascii-p))))))
+    (test '(97 98 99 0) 4 t)
+    (test '(97 224 225 226 227 228 229 65) 14)
+    (test '(54620 0 24291 0 26085) 11)
+    (test '(97 128077 98 9989 65039 65039 65039 65039 65039 65039 65039) 30)
+    (test '(0 #xd800 1) nil)))
+
+#+sb-unicode
+(with-test (:name :output-to-c-string/utf-8/lf)
+  (flet ((test (chars expected &optional error-p)
+           (let ((string (map 'string #'code-char chars)))
+             (multiple-value-bind (result error)
+                 (ignore-errors (sb-impl::output-to-c-string/utf-8/lf string))
+               (if error-p
+                   (unless error
+                     (error "(sb-impl::output-to-c-string/utf-8/lf ~a) => ~a; but an error is expected"
+                            string result))
+                   (unless (and (typep result '(simple-array (unsigned-byte 8) (*)))
+                                (equalp result expected))
+                     (error "(sb-impl::output-to-c-string/utf-8/lf ~a) => ~a; but ~a is expected"
+                            chars result expected)))))))
+    (test '(97 98 99)
+          #(97 98 99 0))
+    (test '(97 224 225 226 227 228 229 65)
+          #(97 195 160 195 161 195 162 195 163 195 164 195 165 65 0))
+    (test '(54620 0 24291 0 26085)
+          #(237 149 156 0 229 187 163 0 230 151 165 0))
+    (test '(97 128077 98 9989 65039 65039 65039 65039 65039 65039 65039)
+          #(97 240 159 145 141 98 226 156 133 239 184 143 239 184 143 239 184 143 239 184 143 239 184 143 239 184 143 239 184 143 0))
+    (test '(0 #xd800 1) nil t)))
+
+#+sb-unicode
+(with-test (:name :string-to-octets-encoding-error)
+  (assert
+   (equalp
+    (handler-bind ((sb-int:character-encoding-error (lambda (c) (use-value #\a c))))
+      (string-to-octets (map 'string #'code-char '(233 233 55955 99))))
+    #(195 169 195 169 97 99))))

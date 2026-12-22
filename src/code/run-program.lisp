@@ -46,11 +46,9 @@
 ;;;; visible at GENESIS time.
 
 #-win32
-(progn
-  (define-alien-routine wrapped-environ (* c-string))
-  (defun posix-environ ()
-    "Return the Unix environment (\"man environ\") as a list of SIMPLE-STRINGs."
-    (c-strings->string-list (wrapped-environ))))
+(defun posix-environ ()
+  "Return the Unix environment as a list of SIMPLE-STRINGs. See `man environ`."
+  (c-strings->string-list (extern-alien environ (* c-string))))
 
 #+win32
 (progn
@@ -186,7 +184,8 @@
   #+win32 copiers ; list of sb-win32::io-copier
   #+win32 (handle nil :type (or null (signed-byte 32)))
   #-win32
-  serve-event-pipe)
+  serve-event-pipe
+  closed-p)
 (declaim (freeze-type process))
 
 (defmethod print-object ((process process) stream)
@@ -203,14 +202,14 @@
   (handle unsigned) (exit-code unsigned :out))
 
 (defun process-exit-code (process)
-  "Return the exit code of PROCESS."
+  "Return the exit code of PROCESS. Can return NIL on a closed process."
   (or (process-%exit-code process)
       (progn (get-processes-status-changes)
              (process-%exit-code process))))
 
 (defun process-status (process)
   "Return the current status of PROCESS.  The result is one of :RUNNING,
-   :STOPPED, :EXITED, or :SIGNALED."
+   :STOPPED, :EXITED, :SIGNALED."
   (get-processes-status-changes)
   (process-%status process))
 
@@ -289,34 +288,17 @@ PROCESS."
   process)
 
 #-win32
-;;; Find the current foreground process group id.
-(defun find-current-foreground-process (proc)
-  (with-alien ((result int))
-    (multiple-value-bind
-          (wonp error)
-        (sb-unix:unix-ioctl (fd-stream-fd (process-pty proc))
-                            sb-unix:TIOCGPGRP
-                            (alien-sap (addr result)))
-      (unless wonp
-        (error "TIOCPGRP ioctl failed: ~S" (strerror error)))
-      result))
-  (process-pid proc))
-
-#-win32
 (defun process-kill (process signal &optional (whom :pid))
   "Hand SIGNAL to PROCESS. If WHOM is :PID, use the kill Unix system call. If
-   WHOM is :PROCESS-GROUP, use the killpg Unix system call. If WHOM is
-   :PTY-PROCESS-GROUP deliver the signal to whichever process group is
-   currently in the foreground.
-   Returns T if successful, otherwise returns NIL and error number (two values)."
-  (let ((pid (ecase whom
-               ((:pid :process-group)
-                (process-pid process))
-               (:pty-process-group
-                (find-current-foreground-process process)))))
-    (let ((result (if (eq whom :process-group)
-                      (sb-unix:unix-killpg pid signal)
-                      (sb-unix:unix-kill pid signal))))
+   WHOM is :PROCESS-GROUP, use the `killpg(1)` Unix system call.
+   Returns T if successful, otherwise returns NIL and error
+   number (two values)."
+  (let ((pid (process-pid process)))
+    (let ((result (ecase whom
+                    (:process-group
+                     (sb-unix:unix-killpg pid signal))
+                    (:pid
+                     (sb-unix:unix-kill pid signal)))))
       (or (zerop result)
           (values nil (sb-unix::get-errno))))))
 
@@ -330,7 +312,8 @@ PROCESS."
         (get-processes-status-changes)))))
 
 (defun process-alive-p (process)
-  "Return T if PROCESS is still alive, NIL otherwise."
+  "Return T if PROCESS is still alive, NIL otherwise. Can return a false
+positive on a closed process."
   (let ((status (process-status process)))
     (if (or (eq status :running)
             (eq status :stopped))
@@ -338,8 +321,10 @@ PROCESS."
         nil)))
 
 (defun process-close (process)
-  "Close all streams connected to PROCESS and stop maintaining the
-status slot."
+  "Close all streams connected to PROCESS, stop maintaining the
+status slot. After PROCESS-CLOSE, PROCESS-ALIVE-P and
+PROCESS-EXIT-CODE can return stale information about a process, so
+should not be used."
   (macrolet ((frob (stream abort)
                `(when ,stream (close ,stream :abort ,abort))))
     #-win32
@@ -347,15 +332,23 @@ status slot."
     (frob (process-input process) t) ; .. 'cause it will generate SIGPIPE.
     (frob (process-output process) nil)
     (frob (process-error process) nil))
-  ;; FIXME: Given that the status-slot is no longer updated,
-  ;; maybe it should be set to :CLOSED, or similar?
-  (with-active-processes-lock ()
-   (setf *active-processes* (delete process *active-processes*)))
+  ;; The process is now closed: PROCESS-ALIVE-P and PROCESS-EXIT-CODE
+  ;; won't return accurate information (unless the process has already
+  ;; exited).
+  (setf (process-closed-p process) t
+        (process-status-hook process) nil)
+  ;; FIXME: I think that on Windows, closing the handle will prevent a
+  ;; zombie process, but if that's wrong, then #+win32 should probably
+  ;; not remove PROCESS from *ACTIVE-PROCESSES*, and should defer the
+  ;; handle close to GET-PROCESSES-STATUS-CHANGES.
   #+win32
-  (let ((handle (shiftf (process-handle process) nil)))
-    (when handle
-      (or (plusp (sb-win32:close-handle handle))
-          (sb-win32::win32-error 'process-close))))
+  (progn
+    (with-active-processes-lock ()
+      (setf *active-processes* (delete process *active-processes*)))
+    (let ((handle (shiftf (process-handle process) nil)))
+      (when handle
+        (or (plusp (sb-win32:close-handle handle))
+            (sb-win32::win32-error 'process-close)))))
   process)
 
 (defun get-processes-status-changes ()
@@ -372,14 +365,15 @@ status slot."
                          (multiple-value-bind (status code core)
                              (waitpid (process-pid proc))
                            (when status
-                             (wake-serve-event proc)
-                             (setf (process-%status proc) status)
-                             (setf (process-%exit-code proc) code)
-                             (when (process-status-hook proc)
-                               (push proc changed))
-                             (when (member status '(:exited :signaled))
-                               (setf (process-core-dumped proc) core)
-                               t))))
+                             (unless (process-closed-p proc)
+                               (wake-serve-event proc)
+                               (setf (process-%status proc) status)
+                               (setf (process-%exit-code proc) code)
+                               (when (process-status-hook proc)
+                                 (push proc changed))
+                               (setf (process-core-dumped proc) core))
+                             (and (member status '(:exited :signaled))
+                                  t))))
                        #+win32
                        (lambda (proc)
                          (let ((handle (process-handle proc)))
@@ -402,21 +396,22 @@ status slot."
     ;; but in the Windows implementation it would be deeply bad.
     (dolist (proc changed)
       (let ((hook (process-status-hook proc)))
-        (funcall hook proc)))))
+        (when hook
+          (funcall hook proc))))))
 
 ;;;; RUN-PROGRAM and close friends
 
 ;;; list of file descriptors and streams to close when RUN-PROGRAM
 ;;; exits due to an error
-(defvar *close-fds-on-error* nil)
+(defvar *close-fds-on-error*)
 ;;; Separate from fds to ensure the finalizer and all the buffers are cleared too.
-(defvar *close-streams-on-error* nil)
+(defvar *close-streams-on-error*)
 
 ;;; list of file descriptors to close when RUN-PROGRAM returns in the parent
-(defvar *close-in-parent* nil)
+(defvar *close-in-parent*)
 
 ;;; list of handlers installed by RUN-PROGRAM.
-(defvar *handlers-installed* nil)
+(defvar *handlers-installed*)
 
 ;;; Find an unused pty. Return three values: the file descriptor for
 ;;; the master side of the pty, the file descriptor for the slave side
@@ -656,8 +651,9 @@ status slot."
     (loop for (arg . rest) on args
           do
           (cond ((and escape
-                      (find-if (lambda (c) (find c '(#\Space #\Tab #\")))
-                               arg))
+                      (or (equal arg "")
+                          (find-if (lambda (c) (find c '(#\Space #\Tab #\")))
+                                   arg)))
                  (escape-arg arg str))
                 (t
                  (write-string arg str)))
@@ -757,105 +753,145 @@ default external format for streams.
 RUN-PROGRAM will return a PROCESS structure. See the CMU Common Lisp
 Users Manual for details about the PROCESS structure.
 
-   Notes about Unix environments (as in the :ENVIRONMENT and :ENV args):
+Notes about Unix environments (as in the :ENVIRONMENT and :ENV args):
 
-   - The SBCL implementation of RUN-PROGRAM, like Perl and many other
-     programs, but unlike the original CMU CL implementation, copies
-     the Unix environment by default.
-   - Running Unix programs from a setuid process, or in any other
-     situation where the Unix environment is under the control of someone
-     else, is a mother lode of security problems. If you are contemplating
-     doing this, read about it first. (The Perl community has a lot of good
-     documentation about this and other security issues in script-like
-     programs.)
+- The SBCL implementation of RUN-PROGRAM, like Perl and many other
+  programs, but unlike the original CMU CL implementation, copies the
+  Unix environment by default.
 
-   The &KEY arguments have the following meanings:
-   :ENVIRONMENT
-      a list of STRINGs describing the new Unix environment
-      (as in \"man environ\"). The default is to copy the environment of
-      the current process.
-   :ENV
-      an alternative lossy representation of the new Unix environment,
-      for compatibility with CMU CL
-   :SEARCH
-      Look for PROGRAM in each of the directories in the child's $PATH
-      environment variable.  Otherwise an absolute pathname is required.
-   :WAIT
-      If non-NIL (default), wait until the created process finishes.  If
-      NIL, continue running Lisp until the program finishes.
-   :PTY (not supported on win32)
-      Either T, NIL, or a stream.  Unless NIL, the subprocess is established
-      under a PTY.  If :pty is a stream, all output to this pty is sent to
-      this stream, otherwise the PROCESS-PTY slot is filled in with a stream
-      connected to pty that can read output and write input.
-   :INPUT
-      Either T, NIL, a pathname, a stream, or :STREAM.
-      T: the standard input for the current process is inherited.
-      NIL: /dev/null (nul on win32) is used.
-      pathname: the specified file is used.
-      stream: all the input is read from that stream and sent to the
+- Running Unix programs from a setuid process, or in any other
+  situation where the Unix environment is under the control of someone
+  else, is a mother lode of security problems. If you are
+  contemplating doing this, read about it first. (The Perl community
+  has a lot of good documentation about this and other security issues
+  in script-like programs.)
+
+The &KEY arguments have the following meanings:
+
+- :ENVIRONMENT
+
+    A list of STRINGs describing the new Unix environment
+    (as in \"man environ\"). The default is to copy the environment of
+    the current process.
+
+- :ENV
+
+    An alternative lossy representation of the new Unix environment,
+    for compatibility with CMU CL.
+
+- :SEARCH
+
+    Look for PROGRAM in each of the directories in the child's $PATH
+    environment variable. Otherwise an absolute pathname is required.
+
+- :WAIT
+
+    If non-NIL (default), wait until the created process finishes. If
+    NIL, continue running Lisp until the program finishes.
+
+- :PTY (not supported on win32)
+
+    Either T, NIL, or a stream. Unless NIL, the subprocess is
+    established under a PTY. If :PTY is a stream, all output to this
+    pty is sent to this stream, otherwise the PROCESS-PTY slot is
+    filled in with a stream connected to pty that can read output and
+    write input.
+
+- :INPUT
+
+    Either T, NIL (the default), a pathname, a stream, or :STREAM.
+
+    - T: the standard input for the current process is inherited.
+    - NIL: `/dev/null` (nul on win32) is used.
+    - Pathname: the specified file is used.
+    - Stream: all the input is read from that stream and sent to the
       subprocess.
-      :STREAM: the PROCESS-INPUT slot is filled in with a stream that sends
-      its output to the process.
-      Defaults to NIL.
-   :IF-INPUT-DOES-NOT-EXIST (when :INPUT is the name of a file)
-      can be one of:
-         :ERROR to generate an error
-         :CREATE to create an empty file
-         NIL (the default) to return NIL from RUN-PROGRAM
-   :OUTPUT
-      Either T, NIL, a pathname, a stream, or :STREAM.
-      T: the standard output for the current process is inherited.
-      NIL: /dev/null (nul on win32) is used.
-      pathname: the specified file is used.
-      stream: all the output from the process is written to this stream.
-      :STREAM: the PROCESS-OUTPUT slot is filled in with a stream that can be
-      read to get the output.
-      Defaults to NIL.
-   :ERROR
-      Same as :OUTPUT, additionally accepts :OUTPUT, making all error
-      output routed to the same place as normal output.
-      Defaults to :OUTPUT.
-   :IF-OUTPUT-EXISTS (when :OUTPUT is the name of a file)
-      can be one of:
-         :ERROR (the default) to generate an error
-         :SUPERSEDE to supersede the file with output from the program
-         :APPEND to append output from the program to the file
-         NIL to return NIL from RUN-PROGRAM, without doing anything
-   :IF-ERROR-EXISTS
-      Same as :IF-OUTPUT-EXISTS, controlling :ERROR output to files.
-      Ignored when :ERROR :OUTPUT.
-      Defaults to :ERROR.
-   :STATUS-HOOK
-      This is a function the system calls whenever the status of the
-      process changes.  The function takes the process as an argument.
-   :EXTERNAL-FORMAT
-      The external-format to use for :INPUT, :OUTPUT, and :ERROR :STREAMs.
-   :DIRECTORY
-      Specifies the directory in which the program should be run.
-      NIL (the default) means the directory is unchanged.
+    - :STREAM: the PROCESS-INPUT slot is filled in with a stream that
+      sends its output to the process.
 
-   :PRESERVE-FDS
-      A sequence of file descriptors which should remain open in the child
-      process.
+- :IF-INPUT-DOES-NOT-EXIST (when :INPUT is the name of a file)
 
-   Windows specific options:
-   :ESCAPE-ARGUMENTS (default T)
-      Controls escaping of the arguments passed to CreateProcess.
-   :WINDOW (default NIL)
-      When NIL, the subprocess decides how it will display its window. The
-      following options control how the subprocess window should be displayed:
-      :HIDE, :SHOW-NORMAL, :SHOW-MAXIMIZED, :SHOW-MINIMIZED, :SHOW-NO-ACTIVATE,
-      :SHOW-MIN-NO-ACTIVE, :SHOW-NA.
-      Note: console application subprocesses may or may not display a console
-      window depending on whether the SBCL runtime is itself a console or GUI
-      application. Invoke CMD /C START to consistently display a console window
-      or use the :WINDOW :HIDE option to consistently hide the console window."
+    It is one of:
+
+    - :ERROR to generate an error
+    - :CREATE to create an empty file
+    - NIL (the default) to return NIL from RUN-PROGRAM
+
+- :OUTPUT
+
+    Either T, NIL (the default), a pathname, a stream, or :STREAM.
+
+    - T: the standard output for the current process is inherited.
+    - NIL: `/dev/null` (nul on win32) is used.
+    - Pathname: the specified file is used.
+    - Stream: all the output from the process is written to this stream.
+    - :STREAM: the PROCESS-OUTPUT slot is filled in with a stream that
+      can be read to get the output.
+
+- :ERROR
+
+    Same as :OUTPUT, additionally accepts :OUTPUT, making all error
+    output routed to the same place as normal output. Defaults to
+    :OUTPUT.
+
+- :IF-OUTPUT-EXISTS (when :OUTPUT is the name of a file)
+
+    It is one of:
+
+    - :ERROR (the default) to generate an error
+    - :SUPERSEDE to supersede the file with output from the program
+    - :APPEND to append output from the program to the file
+    - NIL to return NIL from RUN-PROGRAM, without doing anything
+
+- :IF-ERROR-EXISTS
+
+    Same as :IF-OUTPUT-EXISTS, controlling :ERROR output to files.
+    Ignored when :ERROR :OUTPUT. Defaults to :ERROR.
+
+- :STATUS-HOOK
+
+    This is a function the system calls whenever the status of the
+    process changes. The function takes the process as an argument.
+
+- :EXTERNAL-FORMAT
+
+    The external-format to use for :INPUT, :OUTPUT, and :ERROR :STREAMs.
+
+- :DIRECTORY
+
+    Specifies the directory in which the program should be run.
+    NIL (the default) means the directory is unchanged.
+
+- :PRESERVE-FDS
+
+    A sequence of file descriptors which should remain open in the child
+    process.
+
+Windows specific options:
+
+- `:ESCAPE-ARGUMENTS` (default T)
+
+    Controls escaping of the arguments passed to CreateProcess.
+
+- `:WINDOW` (default NIL)
+
+    When NIL, the subprocess decides how it will display its window.
+    The following options control how the subprocess window should be
+    displayed: `:HIDE`, `:SHOW-NORMAL`, `:SHOW-MAXIMIZED`,
+    `:SHOW-MINIMIZED`, `:SHOW-NO-ACTIVATE`, `:SHOW-MIN-NO-ACTIVE`,
+    `:SHOW-NA`.
+
+    > _Note_: console application subprocesses may or may not display
+    > a console window depending on whether the SBCL runtime is itself
+    > a console or GUI application. Invoke `cmd /c start` to
+    > consistently display a console window or use the `:WINDOW`
+    > `:HIDE` option to consistently hide the console window."
   (when (and env-p environment-p)
     (error "can't specify :ENV and :ENVIRONMENT simultaneously"))
   (let* (;; Clear various specials used by GET-DESCRIPTOR-FOR to
          ;; communicate cleanup info.
          *close-fds-on-error*
+         *close-streams-on-error*
          *close-in-parent*
          *handlers-installed*
          ;; Establish PROC at this level so that we can return it.

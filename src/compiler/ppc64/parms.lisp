@@ -18,7 +18,7 @@
 (defconstant sb-assem:assem-scheduler-p nil)
 (defconstant sb-assem:+inst-alignment-bytes+ 4)
 
-(defconstant +backend-fasl-file-implementation+ :ppc)
+(defconstant sb-fasl:+backend-fasl-file-implementation+ :ppc)
 ;; Granularity at which memory is mapped
 (defconstant +backend-page-bytes+ 65536)
 
@@ -80,7 +80,9 @@
                               :dynamic-space-start #x1000000000)
 
 (defconstant alien-linkage-table-growth-direction :up)
-(defconstant alien-linkage-table-entry-size #+little-endian 28 #+big-endian 24)
+;; ELFv2 uses a 7-instruction inline jump (28 bytes); the ELFv1 ABI uses
+;; a 3-word function descriptor (24 bytes).
+(defconstant alien-linkage-table-entry-size #-ppc64-elfv1 28 #+ppc64-elfv1 24)
 
 
 (defenum (:start 8)
@@ -110,5 +112,11 @@
   #'equalp)
 
 (defconstant-eqx +static-fdefns+
-    `#(two-arg-<= two-arg->= two-arg-/= ,@common-static-fdefns)
+  ;; I really don't understand the need for static-fdefns, since it has only to do
+  ;; with a slightly differenet way of looking up the fdefn; however ltn decides
+  ;; whether to warn or not about "recursion in known fun" based on whether the
+  ;; fdefn is static, which isn't expressing exactly the right notion.
+    `#(two-arg-<= two-arg->= two-arg-/= %negate ,@common-static-fdefns)
   #'equalp)
+
+#+sb-xc-host (defparameter lisp-linkage-space-addr #x1500000000) ; arbitrary

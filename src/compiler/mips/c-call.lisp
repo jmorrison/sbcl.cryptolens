@@ -214,7 +214,6 @@
 
 (define-vop (foreign-symbol-sap)
   (:translate foreign-symbol-sap)
-  (:policy :fast-safe)
   (:args)
   (:arg-types (:constant simple-string))
   (:info foreign-symbol)
@@ -225,7 +224,6 @@
 
 (define-vop (foreign-symbol-dataref-sap)
   (:translate foreign-symbol-dataref-sap)
-  (:policy :fast-safe)
   (:args)
   (:arg-types (:constant simple-string))
   (:info foreign-symbol)
@@ -250,8 +248,8 @@
     (let ((cur-nfp (current-nfp-tn vop)))
       (when cur-nfp
         (store-stack-tn nfp-save cur-nfp))
-      ;; (alien-linkage-table-entry-address 0) is "call-into-c" in mips-assem.S
-      (inst lw tramp null-tn (- (alien-linkage-table-entry-address 0) nil-value))
+      ;; (alien-linkage-index-to-addr 0) is "call-into-c" in mips-assem.S
+      (inst lw tramp null-tn (- (alien-linkage-index-to-addr 0) nil-value))
       (inst nop)
       (inst jal tramp)
       (inst move cfunc function)
@@ -275,7 +273,6 @@
 
 (define-vop (dealloc-number-stack-space)
   (:info amount)
-  (:policy :fast-safe)
   (:temporary (:scs (unsigned-reg) :to (:result 0)) temp)
   (:generator 0
     (unless (zerop amount)
@@ -322,6 +319,7 @@
         `(deref (sap-alien (sap+ ,sap ,(+ offset delta)) (* ,type)))))
      delta)))
 
+;;; FIXME: doesn't actually work (see tests)
 ;;; Returns a vector in static space containing machine code for the
 ;;; callback wrapper
 #-sb-xc-host
@@ -329,9 +327,9 @@
   "Cons up a piece of code which calls enter-alien-callback with INDEX
 and a pointer to the arguments."
   (flet ((make-gpr (n)
-           (make-random-tn :kind :normal :sc (sc-or-lose 'any-reg) :offset n))
+           (make-random-tn (sc-or-lose 'any-reg) n))
          (make-fpr (n)
-           (make-random-tn :kind :normal :sc (sc-or-lose 'double-reg) :offset n)))
+           (make-random-tn (sc-or-lose 'double-reg) n)))
     (let* ((segment (make-segment))
            (n-argument-words
              (mapcar (lambda (arg) (ceiling (alien-type-bits arg) n-word-bits))
@@ -411,12 +409,12 @@ and a pointer to the arguments."
                       (bug "Unknown alien floating point type: ~S" type))))))
         (assemble (segment 'nil)
           (mapc #'save-arg argument-types n-argument-words)
-          ;; funcall3 (enter-alien-callback, index, args, return-area)
+          ;; callback_wrapper_trampoline (index, args, return-area)
           ;;
           ;; INDEX is fixnumized, ARGS and RETURN-AREA don't need to be
           ;; because they're word-aligned. Kinda gross, but hey ...
-          (destructuring-bind (v0 v1 a0 a1 a2 a3 t9 gp sp ra)
-              (mapcar #'make-gpr '(2 3 4 5 6 7 25 28 29 31))
+          (destructuring-bind (v0 v1 a0 a1 a2 t9 gp sp ra)
+              (mapcar #'make-gpr '(2 3 4 5 6 25 28 29 31))
             ;; Allocate stack frame.
             (inst subu sp n-frame-bytes)
 
@@ -425,13 +423,11 @@ and a pointer to the arguments."
             (inst sw ra sp (- n-frame-bytes n-word-bytes))
 
             ;; Setup the args and make the call.
-            (inst li a0 (static-fdefn-fun-addr 'enter-alien-callback))
-            (inst lw a0 a0)
-            (inst li t9 (foreign-symbol-address "funcall3"))
-            (inst li a1 (fixnumize index))
-            (inst addu a2 sp n-frame-bytes)
+            (inst li t9 (callback_wrapper_trampoline))
+            (inst li a0 (fixnumize index))
+            (inst addu a1 sp n-frame-bytes)
             (inst jal t9)
-            (inst addu a3 sp n-callee-register-args-bytes)
+            (inst addu a2 sp n-callee-register-args-bytes)
 
             ;; We're back! Restore GP.
             (inst lw gp sp (- n-frame-bytes (* 2 n-word-bytes)))

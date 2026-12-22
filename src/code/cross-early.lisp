@@ -21,6 +21,27 @@
 
 (declaim (declaration explicit-check always-bound))
 
+;;; CMUCL warns about NIL not being an integer
+#+host-quirks-cmu
+(declaim (notinline position position-if position-if-not))
+
+(defvar *default-source-external-format* :default
+  "If COMPILE-FILE's :EXTERNAL-FORMAT is :DEFAULT, the source file is
+  OPENed with *DEFAULT-SOURCE-EXTERNAL-FORMAT*. :DEFAULT, the default
+  value of this variable, tells OPEN to default to
+  *DEFAULT-EXTERNAL-FORMAT*. Since :DEFAULT is OPEN's default
+  :EXTERNAL-FORMAT, this is all very default.")
+
+(defmacro defglobal (name value &rest doc)
+  `(eval-when (:compile-toplevel :load-toplevel :execute)
+     (defparameter ,name
+       (if (boundp ',name)
+           (symbol-value ',name)
+           ,value)
+       ,@doc)))
+
+(defmacro define-load-time-global (&rest args) `(defvar ,@args))
+
 (defmacro sb-xc:defconstant (&rest args)
   `(eval-when (:compile-toplevel :load-toplevel :execute)
      (cl:defconstant ,@args)))
@@ -63,12 +84,6 @@
     (or (gethash bits table)
         (setf (gethash bits table) (%%make-single-float bits)))))
 
-(defun %single-bits-from (sign exponent mantissa)
-  (declare (type bit sign)
-           (type (unsigned-byte 8) exponent)
-           (type (unsigned-byte 23) mantissa))
-  (logior (ash (cl:- sign) 31) (ash exponent 23) mantissa))
-
 (defstruct (double-float (:include float
                           (bits (error "unspecifier %BITS") :type (signed-byte 64)))
                          (:constructor %%make-double-float (bits))))
@@ -96,49 +111,10 @@
            (type (unsigned-byte 32) lo))
   (%make-double-float (logior (ash hi 32) lo)))
 
-(defun %double-bits-from (sign exponent mantissa)
-  (declare (type bit sign)
-           (type (unsigned-byte 11) exponent)
-           (type (unsigned-byte 52) mantissa))
-  (logior (ash (cl:- sign) 63) (ash exponent 52) mantissa))
 (defun double-float-low-bits (x)
   (logand (double-float-bits x) #xffffffff))
 (defun double-float-high-bits (x)
   (ash (double-float-bits x) -32))
-
-(macrolet ((def (name bits-fun n-exponent-bits n-mantissa-bits)
-             (let ((initial-exponent (1- (ash 1 (1- n-exponent-bits))))
-                   (max-exponent (1- (ash 1 n-exponent-bits))))
-             `(defun ,name (rational)
-                (declare (type cl:rational rational))
-                (let ((sign (if (cl:= (cl:signum rational) -1) 1 0))
-                      (magnitude (cl:abs rational)))
-                  (when (cl:= magnitude 0)
-                    (return-from ,name (,bits-fun 0 0 0)))
-                  (loop with dir = (if (cl:> magnitude 1) -1 1)
-                        for exponent = ,initial-exponent then (cl:- exponent dir)
-                        for mantissa = magnitude then (cl:* mantissa (cl:expt 2 dir))
-                        until (and (cl:<= 1 mantissa) (cl:< mantissa 2))
-                        ;; the calls to CL:ROUND in this FINALLY
-                        ;; clause are the representation of the FPU
-                        ;; rounding mode.
-                        finally (let ((%mantissa (cl:round (cl:* (cl:1- mantissa) (cl:expt 2 ,n-mantissa-bits)))))
-                                  (when (cl:= %mantissa (cl:expt 2 ,n-mantissa-bits))
-                                    (incf exponent)
-                                    (setf %mantissa 0))
-                                  (when (cl:>= exponent ,max-exponent)
-                                    (setf exponent ,max-exponent %mantissa 0))
-                                  (when (cl:<= exponent 0)
-                                    (setf %mantissa (cl:round (cl:* mantissa (cl:expt 2 (cl:+ -1 ,n-mantissa-bits exponent))))
-                                          exponent 0))
-                                  (return (,bits-fun sign exponent %mantissa)))))))))
-  (def %single-bits-from-rational %single-bits-from 8 23)
-  (def %double-bits-from-rational %double-bits-from 11 52))
-
-(defun flonum-from-rational (rational format)
-  (ecase format
-    (single-float (make-single-float (%single-bits-from-rational rational)))
-    (double-float (%make-double-float (%double-bits-from-rational rational)))))
 
 (deftype real () '(or cl:rational float))
 (declaim (inline realp))
@@ -157,7 +133,7 @@
   (imag nil :type real :read-only t))
 
 (defmethod print-object ((obj complexnum) stream)
-  (write-string "#.(COMPLEX " stream)
+  (write-string "#C( " stream)
   (prin1 (complexnum-real obj) stream)
   (write-char #\Space stream)
   (prin1 (complexnum-imag obj) stream)
@@ -166,6 +142,15 @@
 (defmethod cl:make-load-form ((obj complexnum) &optional env)
   (declare (ignore env))
   `(complex ,(complexnum-real obj) ,(complexnum-imag obj)))
+
+;;; KLUDGE: this is more-or-less copied from sharpm,
+(defun sb-cold::read-target-complex (stream sub-char numarg)
+  (declare (ignore sub-char numarg))
+  (let ((cnum (read stream t nil t)))
+    (when *read-suppress* (return-from sb-cold::read-target-complex nil))
+    (if (and (listp cnum) (= (length cnum) 2))
+        (complex (car cnum) (cadr cnum))
+        (error "illegal complex number format: #C~S" cnum))))
 
 (defvar *interned-complex-numbers* (make-hash-table :test #'equal))
 
@@ -187,6 +172,8 @@
   (and (complexp x) (single-float-p (complexnum-real x))))
 (defun complex-double-float-p (x)
   (and (complexp x) (double-float-p (complexnum-real x))))
+(defun complex-float-p (x)
+  (and (complexp x) (floatp (complexnum-real x))))
 
 ;;; Unlike for type FLOAT, where we don't in practice need lists as specifiers,
 ;;; we do use (COMPLEX foo) specifiers all over the place. But this deftype
@@ -198,6 +185,7 @@
         ((eq spec 'double-float) '(satisfies complex-double-float-p))
         #+long-float
         ((eq spec 'long-float) '(satisfies complex-long-float-p))
+        ((eq spec 'float) '(satisfies complex-float-p))
         (t (error "complex type specifier too complicated: ~s" spec))))
 
 (deftype number () '(or real complex))
@@ -213,11 +201,41 @@
 (declaim (inline zerop))
 (defun zerop (x) (if (rationalp x) (= x 0) (sb-xc:= x 0)))
 
+(declaim (inline minusp))
+(defun minusp (x) (if (rationalp x) (< x 0) (sb-xc:< x 0)))
+
 (declaim (inline expt))
 (defun expt (base power)
   (if (and (rationalp base) (integerp power))
       (cl:expt base power)
       (xfloat-expt base power)))
+
+(macrolet ((define (name)
+             `(defun ,name (numerator denominator)
+                (declare (integer numerator denominator))
+                (cl:/ numerator denominator))))
+  (define %make-ratio))
+
+(declaim (inline bignum-ashift-left-fixnum))
+(defun bignum-ashift-left-fixnum (fixnum count)
+  (ash fixnum count))
+
+(macrolet ((define (name type)
+             `(progn
+                (declaim (inline ,name))
+                (defun ,name (bignum)
+                  (coerce bignum ',type)))))
+  (define bignum-to-single-float single-float)
+  (define bignum-to-double-float double-float))
+
+(macrolet ((define (name)
+             `(defun ,name (x exp)
+                (declare (ignore x exp))
+                (error "Unimplemented."))))
+  (define sb-kernel::scale-single-float-maybe-underflow)
+  (define sb-kernel::scale-single-float-maybe-overflow)
+  (define sb-kernel::scale-double-float-maybe-underflow)
+  (define sb-kernel::scale-double-float-maybe-overflow))
 
 (macrolet ((define (name float-fun)
              `(progn
@@ -284,3 +302,27 @@
                                 et)))))
         (t
          (cl:coerce object type))))
+
+(defun simple-rank-1-array-*-p (x)
+  (typep x '(simple-array * (*))))
+
+;;; This table defines a more modern approach to the event logging macros.
+;;; The identifier-to-number mapping is autogenerated, the argument count to EVENT can
+;;; not be gotten wrong due to user error, and you can filter events at recording time.
+;;; odxprint tries to something vaguely similar, but in my experience odxprint is actively
+;;; harmful to low-level debugging just when you most want it to work, because
+;;; snprintf can drastically affect the timing of events, and stdio can deadlock,
+;;; whereas the event buffer does not suffer from those problems.
+(defparameter *c-runtime-events*
+  '((|GotSignal| "got signal %d @ pc=%p")
+    (|SigDeferred_IntDisabled| "can_handle_now(%p,%d): deferred (RACE=%d)")
+    (|SigDeferred_PA| "can_handle_now(%p,%d): deferred (PA)")
+    (|StopDeferred_GCinhibit| "stop_for_gc deferred for *GC-INHIBIT*")
+    (|StopDeferred_PA| "stop_for_gc deferred for PA")
+    (|StopForGC| "stop_for_gc")
+    (|AfterGCblockedDeferrables| "cleaning up after gc_blocked_deferrables")
+    (|Suspended| "suspended")
+    (|Resumed| "resumed")
+    (|STW_end| "/gc_stop_the_world:end")
+    (|FutexWait| "futex_wait %p")
+    (|FutexWake| "futex_wake %p")))

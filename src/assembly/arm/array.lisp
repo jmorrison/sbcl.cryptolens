@@ -13,7 +13,6 @@
 (in-package "SB-VM")
 
 (define-assembly-routine (allocate-vector-on-heap
-                          (:policy :fast-safe)
                           (:arg-types positive-fixnum
                                       positive-fixnum
                                       positive-fixnum))
@@ -55,7 +54,6 @@
     (move result vector)))
 
 (define-assembly-routine (allocate-vector-on-stack
-                          (:policy :fast-safe)
                           (:arg-types positive-fixnum
                                       positive-fixnum
                                       positive-fixnum))
@@ -72,6 +70,7 @@
     ;; boxed words == unboxed bytes
     (inst add ndescr words (* (1+ vector-data-offset) n-word-bytes))
     (inst bic ndescr ndescr lowtag-mask)
+    (generate-stack-overflow-check nil ndescr pa-flag)
     (allocation nil ndescr other-pointer-lowtag vector
                 :flag-tn pa-flag
                 :stack-allocate-p t)

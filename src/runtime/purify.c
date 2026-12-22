@@ -435,9 +435,6 @@ ptrans_otherptr(lispobj thing, lispobj header, boolean constant)
       case CODE_HEADER_WIDETAG:
         return ptrans_code(thing);
 
-      case RETURN_PC_WIDETAG:
-        return ptrans_returnpc(thing, header);
-
       case FDEFN_WIDETAG:
         return ptrans_fdefn(thing, header);
 
@@ -546,7 +543,6 @@ pscav(lispobj *addr, long nwords, boolean constant)
                 break;
 
               case SIMPLE_FUN_WIDETAG:
-              case RETURN_PC_WIDETAG:
                 /* We should never hit any of these, 'cause they occur
                  * buried in the middle of code objects. */
                 gc_abort();
@@ -673,9 +669,8 @@ purify(lispobj static_roots, lispobj read_only_roots)
     fflush(stdout);
 #endif
 
-    pscav( (lispobj *)all_threads->binding_stack_start,
-           (lispobj *)get_binding_stack_pointer(all_threads) -
-           all_threads->binding_stack_start,
+    pscav(all_threads->binding_stack_start,
+          get_binding_stack_pointer(all_threads) - all_threads->binding_stack_start,
           0);
 
 #ifdef PRINTNOISE

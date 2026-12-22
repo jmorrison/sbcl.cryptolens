@@ -13,24 +13,27 @@
 
 ;;; Instruction-like macros.
 
-(defmacro move (dst src)
+(defmacro move (dst src &optional vector-size)
   "Move SRC into DST unless they are location=."
   (once-only ((n-dst dst)
               (n-src src))
     `(unless (location= ,n-dst ,n-src)
-       (inst mov ,n-dst ,n-src))))
+       (inst mov ,n-dst ,n-src ,@(when vector-size
+                                   `(,vector-size))))))
+
+(defmacro move-128 (dst src)
+  (once-only ((n-dst dst)
+              (n-src src))
+    `(unless (location= ,n-dst ,n-src)
+       (with-128-parts (lo-dst hi-dst ,n-dst lo-src hi-src ,n-src)
+         (inst mov lo-dst lo-src)
+         (inst mov hi-dst hi-src)))))
 
 (defmacro move-float (dst src)
   (once-only ((n-dst dst)
               (n-src src))
     `(unless (location= ,n-dst ,n-src)
        (inst fmov ,n-dst ,n-src))))
-
-(defmacro move-complex-double (dst src)
-  (once-only ((n-dst dst)
-              (n-src src))
-    `(unless (location= ,n-dst ,n-src)
-       (inst s-mov ,n-dst ,n-src))))
 
 (defun logical-mask (x)
   (cond ((encode-logical-immediate x)
@@ -95,7 +98,7 @@
      (inst add ,lr ,lr 4)
      (inst br ,lr)))
 
-(defmacro lisp-return (lr return-style)
+(defmacro lisp-return (lr return-style &optional load-cfp-lr)
   "Return to RETURN-PC."
   `(progn
      ;; Indicate a single-valued return by clearing the Z flag
@@ -103,6 +106,8 @@
          (:single-value '((inst cmp null-tn 0)))
          (:multiple-values '((inst cmp zr-tn zr-tn)))
          (:known))
+     ,@(and load-cfp-lr
+            `((loadw-pair cfp-tn ocfp-save-offset ,lr lra-save-offset cfp-tn)))
      (inst ret ,lr)))
 
 ;;;; Stack TN's
@@ -143,6 +148,14 @@
 
 ;;;; Storage allocation:
 
+(defun generate-stack-overflow-check (vop size)
+  (let ((overflow (generate-error-code vop
+                                       'stack-allocated-object-overflows-stack-error
+                                       size)))
+    (loadw tmp-tn thread-tn thread-control-stack-end-slot)
+    (inst sub tmp-tn tmp-tn csp-tn)
+    (inst cmp tmp-tn size)
+    (inst b :le overflow)))
 
 ;;; This is the main mechanism for allocating memory in the lisp heap.
 ;;;
@@ -181,12 +194,6 @@
   (if stack-allocate-p
       (assemble ()
         (cond ((aligned-stack-p stack-allocate-p)
-               (assemble ()
-                 (inst tst csp-tn lowtag-mask)
-                 (inst b :eq skip)
-                 (inst add csp-tn csp-tn 8)
-                 (error-call nil 'sb-kernel::unreachable-error)
-                 skip)
                (move tmp-tn csp-tn)
                (inst add csp-tn csp-tn (add-sub-immediate size result-tn))
                (inst add result-tn tmp-tn lowtag))
@@ -248,7 +255,7 @@
        (when ,type-code
          (load-immediate-word ,flag-tn (compute-object-header ,size ,type-code))
          ,@(and store-type-code
-                `((storew ,flag-tn ,result-tn 0 ,lowtag))))
+                `((storew ,flag-tn tmp-tn))))
        ,@body)))
 
 ;;;; Error Code
@@ -344,7 +351,7 @@
          (progn
            (when ,sync
             (inst dmb :ishst))
-           (inst str (32-bit-reg zr-tn)
+           (inst str wzr-tn
                  (@ thread-tn
                     (* n-word-bytes thread-pseudo-atomic-bits-slot)))
            (inst ldr (32-bit-reg ,flag-tn)
@@ -362,7 +369,6 @@
   `(define-vop (,name)
      ,@(when translate
          `((:translate ,translate)))
-     (:policy :fast-safe)
      (:args (object :scs (descriptor-reg))
             (index :scs (any-reg unsigned-reg signed-reg immediate)))
      (:arg-types ,type tagged-num)
@@ -387,7 +393,6 @@
     ((data-vector-set/simple-vector %weakvec-set)
      `(define-vop (,name)
         (:translate ,translate)
-        (:policy :fast-safe)
         (:args (object :scs (descriptor-reg))
                (index :scs (any-reg unsigned-reg signed-reg immediate))
                (value :scs (,@scs zero)))
@@ -422,14 +427,27 @@
     (t
      `(define-vop (,name)
         (:translate ,translate)
-        (:policy :fast-safe)
         (:args (object :scs (descriptor-reg))
                (index :scs (any-reg unsigned-reg signed-reg immediate))
-               (value :scs (,@scs zero)))
+               (value :scs (,@scs ,(case el-type
+                                     (double-float
+                                      '(fp-immediate (eql (tn-value tn) 0d0)))
+                                     (complex-single-float
+                                      '(fp-immediate (eql (tn-value tn) #c(0f0 0f0))))
+                                     (t
+                                      'zero)))))
         (:arg-types ,type tagged-num ,el-type)
         (:vop-var vop)
+        ,@(if barrierp '((:gc-barrier 0 2)
+                         (:info barrier)))
         (:generator 2
-          ,@(if barrierp '((emit-gengc-barrier object nil tmp-tn (vop-nth-arg 2 vop) value)))
+          ,@(when barrierp
+              '((when barrier
+                  (emit-gengc-barrier object nil tmp-tn t))))
+          ,@(case el-type
+              ((double-float complex-single-float)
+               '((when (sc-is value fp-immediate)
+                   (setf value zr-tn)))))
           (sc-case index
             (immediate
              (inst str value (@ object (load-store-offset
@@ -445,7 +463,6 @@
   `(define-vop (,name)
      ,@(when translate
          `((:translate ,translate)))
-     (:policy :fast-safe)
      (:args (object :scs (descriptor-reg))
             (index :scs (any-reg unsigned-reg signed-reg immediate)))
      (:arg-types ,type tagged-num)
@@ -484,58 +501,63 @@
 
 (defmacro define-partial-setter (name type size offset lowtag scs el-type
                                  &optional translate)
-  (let ((value `((value :scs ,scs
-                             :load-if (not (and (sc-is value immediate)
-                                                (eql (tn-value value) 0))))))
-        (setf-p (typep translate '(cons (eql setf)))))
-   `(define-vop (,name)
-      ,@(when translate
-          `((:translate ,translate)))
-      (:policy :fast-safe)
-      (:args ,@(when setf-p
-                 value)
-             (object :scs (descriptor-reg))
-             (index :scs (any-reg unsigned-reg signed-reg immediate))
-             ,@(unless setf-p
-                 value))
-      (:arg-types ,@(when setf-p
-                      `(,el-type))
-                  ,type
-                  tagged-num
-                  ,@(unless setf-p
-                      `(,el-type)))
-      (:generator 5
-        (when (sc-is value immediate)
-          (setf value zr-tn))
-        ,@(multiple-value-bind (op shift)
-              (ecase size
-                (:byte
-                 (values 'strb 0))
-                (:short
-                 (values 'strh 1))
-                ((:word :single-float)
-                 (values 'str 2)))
-            (let ((value (if (eq size :word)
-                             '(32-bit-reg value)
-                             'value)))
-              `((sc-case index
-                  (immediate
-                   (inst ,op ,value (@ object (load-store-offset
-                                               (+
-                                                (ash (tn-value index) ,shift)
-                                                (- (* ,offset n-word-bytes) ,lowtag))))))
-                  (t
-                   (let ((shift ,shift))
-                     (when (sc-is index any-reg)
-                       (decf shift n-fixnum-tag-bits))
-                     (inst add tmp-tn object (if (minusp shift)
-                                                 (asr index (- shift))
-                                                 (lsl index shift)))
-                     (inst ,op
-                           ,value (@ tmp-tn (- (* ,offset n-word-bytes) ,lowtag)))))))))))))
+  (multiple-value-bind (immediate-sc immediate-value)
+      (case el-type
+        (single-float (values 'fp-immediate 0f0))
+        (t (values 'immediate 0)))
+    (let ((value `((value :scs (,@scs (,immediate-sc
+                                       (eql (tn-value tn) ,immediate-value))))))
+          (setf-p (typep translate '(cons (eql setf)))))
+      `(define-vop (,name)
+         ,@(when translate
+             `((:translate ,translate)))
+         (:args ,@(when setf-p
+                    value)
+                (object :scs (descriptor-reg))
+                (index :scs (any-reg unsigned-reg signed-reg immediate))
+                ,@(unless setf-p
+                    value))
+         (:arg-types ,@(when setf-p
+                         `(,el-type))
+                     ,type
+                     tagged-num
+                     ,@(unless setf-p
+                         `(,el-type)))
+         (:generator 5
+           (when (sc-is value ,immediate-sc)
+             (setf value wzr-tn))
+           ,@(multiple-value-bind (op shift)
+                 (ecase size
+                   (:byte
+                    (values 'strb 0))
+                   (:short
+                    (values 'strh 1))
+                   ((:word :single-float)
+                    (values 'str 2)))
+               (let ((value (if (eq size :word)
+                                '(32-bit-reg value)
+                                'value)))
+                 `((sc-case index
+                     (immediate
+                      (inst ,op ,value (@ object (load-store-offset
+                                                  (+
+                                                   (ash (tn-value index) ,shift)
+                                                   (- (* ,offset n-word-bytes) ,lowtag))))))
+                     (t
+                      (let ((shift ,shift))
+                        (when (sc-is index any-reg)
+                          (decf shift n-fixnum-tag-bits))
+                        (inst add tmp-tn object (if (minusp shift)
+                                                    (asr index (- shift))
+                                                    (lsl index shift)))
+                        (inst ,op
+                              ,value (@ tmp-tn (- (* ,offset n-word-bytes) ,lowtag))))))))))))))
 
 (defun load-inline-constant (dst &rest constant-descriptor)
-  (inst load-from-label dst (cdr (apply #'register-inline-constant constant-descriptor))))
+  (let ((label (cdr (apply #'register-inline-constant constant-descriptor))))
+   (if (vectorp (car constant-descriptor))
+       (inst adr dst label)
+       (inst load-from-label dst label))))
 
 ;;;
 
@@ -562,3 +584,47 @@
   `(inst str ,reg (@ thread-tn ,(info :variable :wired-tls symbol)))
   #-sb-thread
   `(store-symbol-value ,reg ,symbol))
+
+#+tls-based-mv-return
+(defmacro thread-mv-count ()
+  ;; This is byte index 1 of thread_state_word
+  '(@ thread-tn (1+ (ash thread-state-word-slot word-shift))))
+
+;;; Load constants, stack-values, reusing when possible
+(defmacro maybe-load (tn &optional (temp 'temp))
+  (once-only ((tn tn))
+    `(sc-case ,tn
+       ((any-reg descriptor-reg)
+        ,tn)
+       ((immediate constant)
+        (cond ((not (sb-c::tn-leaf ,tn))
+               (load-constant vop ,tn ,temp)
+               ,temp)
+              ((eql (tn-value ,tn) 0)
+               zr-tn)
+              ((or (eql prev-constant (tn-value ,tn))
+                   (progn
+                     (setf prev-constant (tn-value ,tn))
+                     nil))
+               temp)
+              ((sc-is ,tn constant)
+               (load-constant vop ,tn ,temp)
+               ,temp)
+              (t
+               (load-immediate vop ,tn ,temp)
+               ,temp)))
+       (control-stack
+        (setf prev-constant nil)
+        (load-stack-tn ,temp ,tn)
+        ,temp))))
+
+(defun bic-mask (x)
+  (ldb (byte 64 0) (lognot x)))
+
+(defun stp-stack (a b stack &optional (fp cfp-tn) (tmp tmp-tn))
+  (let ((offset (tn-byte-offset stack)))
+    (cond ((ldp-stp-offset-p offset)
+           (inst stp a b (@ fp offset)))
+          (t
+           (inst str a (@ fp (load-store-offset offset tmp)))
+           (inst str b (@ fp (load-store-offset (+ offset 8) tmp)))))))

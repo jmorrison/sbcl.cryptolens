@@ -278,7 +278,7 @@
 ;;;     <padding to dual-word boundary>
 ;;;     start of instructions
 ;;;     ...
-;;;     fun-headers and lra's buried in here randomly
+;;;     fun-headers buried in here randomly
 ;;;     ...
 ;;;     <padding to dual-word boundary>
 ;;;
@@ -290,8 +290,6 @@
 ;;;     type
 ;;;     info
 ;;;
-;;; LRA layout (dual word aligned):
-;;;     header-word
 
 (declaim (inline words-to-bytes))
 
@@ -354,28 +352,6 @@
   (declare (type address address)
            (type alignment size))
   (zerop (logand (1- size) address)))
-
-#-(or x86 x86-64 arm64 riscv)
-(progn
-(defconstant lra-size (words-to-bytes 1))
-(defun lra-hook (chunk stream dstate)
-  (declare (type dchunk chunk)
-           (ignore chunk)
-           (type (or null stream) stream)
-           (type disassem-state dstate))
-  (when (and (aligned-p (dstate-cur-addr dstate)
-                        (* 2 sb-vm:n-word-bytes))
-             ;; Check type.
-             (= (sap-ref-8 (dstate-segment-sap dstate)
-                                  (if (eq (dstate-byte-order dstate)
-                                          :little-endian)
-                                      (dstate-cur-offs dstate)
-                                      (+ (dstate-cur-offs dstate)
-                                         (1- lra-size))))
-                sb-vm:return-pc-widetag))
-    (when stream
-      (note "possible LRA header" dstate)))
-  nil))
 
 ;;; Print the fun-header (entry-point) pseudo-instruction at the
 ;;; current location in DSTATE to STREAM and skip 2 words.
@@ -1217,25 +1193,22 @@
                    (compute-prefilter args cache)
                    control))))))
 
+(define-load-time-global *instructions* nil)
 (defun !compile-inst-printers ()
   (let ((package sb-assem::*backend-instruction-set-package*)
         (cache (list (list :printer) (list :prefilter) (list :labeller))))
     (do-symbols (symbol package)
       (awhen (get symbol 'instruction-flavors)
-        (setf (get symbol 'instructions)
-              (collect-inst-variants symbol package it cache))))
+        (push (collect-inst-variants symbol package it cache) *instructions*)))
     (unless (sb-impl::!c-runtime-noinform-p)
       (format t "~&Disassembler: ~{~D printers, ~D prefilters, ~D labelers~}~%"
               (mapcar (lambda (x) (length (cdr x))) cache)))))
 
 ;;; Get the instruction-space, creating it if necessary.
-(defun get-inst-space (&key (package sb-assem::*backend-instruction-set-package*)
-                            force)
+(defun get-inst-space (&key force)
   (let ((ispace *disassem-inst-space*))
     (when (or force (null ispace))
-      (let ((insts nil))
-        (do-symbols (symbol package)
-          (setq insts (nconc (copy-list (get symbol 'instructions)) insts)))
+      (let ((insts (reduce (lambda (a b) (append b a)) *instructions*)))
         (setf ispace (sb-vm:without-arena "disassem" (build-inst-space insts))))
       (setf *disassem-inst-space* ispace))
     ispace))
@@ -1316,6 +1289,12 @@
 
 (macrolet ((with-print-restrictions (&rest body)
              `(let ((*print-pretty* t)
+                    ;; Truncating end-of-line notes is not very informative, certainly
+                    ;; now that so many FDEFNs have compound names like
+                    ;;  #<SB-KERNEL:FDEFN (SB-IMPL::SPECIALIZED-XEP
+                    ;;                     F ..))
+                    ;; hence the extremely generous overriding value for right-margin.
+                    (*print-right-margin* 200)
                     (*print-lines* 2)
                     (*print-length* 4)
                     (*print-level* 4))
@@ -1327,18 +1306,24 @@
 (defun print-notes-and-newline (stream dstate)
   (declare (type stream stream)
            (type disassem-state dstate))
-  (with-print-restrictions
-    (dolist (note (dstate-notes dstate))
-      (format stream "~Vt " *disassem-note-column*)
-      (pprint-logical-block (stream nil :per-line-prefix "; ")
-      (etypecase note
-        (string
-         (write-string note stream))
-        (function
-         (funcall note stream))))
-      (terpri stream))
-    (fresh-line stream)
-    (setf (dstate-notes dstate) nil)))
+  (flet ((print-note (note)
+           (format stream "~Vt " *disassem-note-column*)
+           (pprint-logical-block (stream nil :per-line-prefix "; ")
+             (etypecase note
+               (string
+                (write-string note stream))
+               (function
+                (funcall note stream))))
+           (terpri stream)))
+    (let ((notes (dstate-notes dstate)))
+      (when notes
+        (with-print-restrictions
+            (if (listp notes)
+                (dolist (note (dstate-notes dstate))
+                  (print-note note))
+                (print-note notes)))
+        (setf (dstate-notes dstate) nil))))
+  (fresh-line stream))
 
 (defun prin1-short (thing stream)
   (with-print-restrictions
@@ -1368,11 +1353,11 @@
         (write-string ", " stream))
       (format stream "#X~2,'0x" (sap-ref-8 sap (+ offs start-offs))))))
 
-(defvar *default-dstate-hooks*
-  (list* #-(or x86 x86-64 arm64 riscv) #'lra-hook nil))
+(defvar *default-dstate-hooks* nil)
 
 ;;; Make a disassembler-state object.
 (defun make-dstate (&optional (fun-hooks *default-dstate-hooks*))
+  (declare (inline %make-dstate))
   (let ((alignment sb-assem:+inst-alignment-bytes+)
         (arg-column
          (+ 2 ; for the leading "; " on each line
@@ -1390,11 +1375,13 @@
 
 ;;; Logically or MASK into the set of instruction properties in DSTATE.
 (defun dstate-setprop (dstate mask)
+  (declare (fixnum mask))
   (setf (dstate-inst-properties dstate) (logior mask (dstate-inst-properties dstate))))
 
 ;;; Return non-NIL if any bit in MASK
 ;;; is in the set of instruction properties in DSTATE.
 (defun dstate-getprop (dstate mask)
+  (declare (fixnum mask))
   (logtest mask (dstate-inst-properties dstate)))
 
 (defun add-fun-header-hooks (segment)
@@ -1463,9 +1450,9 @@
 
 (defstruct (source-form-cache (:conc-name sfcache-)
                               (:copier nil))
-  (debug-source nil :type (or null debug-source))
+  (debug-source nil :type (or null sb-di:debug-source))
   (toplevel-form-index -1 :type fixnum)
-  (last-location-retrieved nil :type (or null code-location))
+  (last-location-retrieved nil :type (or null sb-di:code-location))
   (last-form-retrieved -1 :type fixnum))
 
 ;;; Return a memory segment located at the system-area-pointer returned by
@@ -1495,7 +1482,7 @@
   (declare (type (function () system-area-pointer) sap-maker)
            (type disassem-length length)
            (type (or null address) virtual-location)
-           (type (or null debug-fun) debug-fun)
+           (type (or null sb-di:debug-fun) debug-fun)
            (type (or null source-form-cache) source-form-cache))
   (let ((segment
          (%make-segment
@@ -1554,23 +1541,23 @@
 
 (defun get-different-source-form (loc context &optional cache)
   (if (and cache
-           (eq (code-location-debug-source loc)
+           (eq (sb-di:code-location-debug-source loc)
                (sfcache-debug-source cache))
-           (eq (code-location-toplevel-form-offset loc)
+           (eq (sb-di:code-location-toplevel-form-offset loc)
                (sfcache-toplevel-form-index cache))
-           (or (eql (code-location-form-number loc)
+           (or (eql (sb-di:code-location-form-number loc)
                     (sfcache-last-form-retrieved cache))
                (awhen (sfcache-last-location-retrieved cache)
-                 (code-location= loc it))))
+                 (sb-di:code-location= loc it))))
       (values nil nil)
       (let ((form (sb-debug::code-location-source-form loc context nil)))
         (when cache
           (setf (sfcache-debug-source cache)
-                (code-location-debug-source loc))
+                (sb-di:code-location-debug-source loc))
           (setf (sfcache-toplevel-form-index cache)
-                (code-location-toplevel-form-offset loc))
+                (sb-di:code-location-toplevel-form-offset loc))
           (setf (sfcache-last-form-retrieved cache)
-                (code-location-form-number loc))
+                (sb-di:code-location-form-number loc))
           (setf (sfcache-last-location-retrieved cache) loc))
         (values form t))))
 
@@ -1647,7 +1634,8 @@
 ;;; Return a STORAGE-INFO struction describing the object-to-source
 ;;; variable mappings from DEBUG-FUN.
 (defun storage-info-for-debug-fun (debug-fun)
-  (declare (type debug-fun debug-fun))
+  (declare (type sb-di:debug-fun debug-fun)
+           (inline make-storage-info))
   (let ((sc-vec sb-c:*backend-sc-numbers*)
         (groups nil)
         (debug-vars (sb-di::debug-fun-debug-vars debug-fun)))
@@ -1697,10 +1685,10 @@
 
 (defun source-available-p (debug-fun)
   (handler-case
-      (do-debug-fun-blocks (block debug-fun)
+      (sb-di:do-debug-fun-blocks (block debug-fun)
         (declare (ignore block))
         (return t))
-    (no-debug-blocks () nil)))
+    (sb-di:no-debug-blocks () nil)))
 
 (defun print-block-boundary (stream dstate)
   (let ((os (dstate-output-state dstate)))
@@ -1715,7 +1703,7 @@
 ;;; structure, in which case it is used to cache forms from files.
 (defun add-source-tracking-hooks (segment debug-fun &optional sfcache)
   (declare (type segment segment)
-           (type (or null debug-fun) debug-fun)
+           (type (or null sb-di:debug-fun) debug-fun)
            (type (or null source-form-cache) sfcache))
   (let ((last-block-pc -1))
     (flet ((add-hook (pc fun &optional before-address)
@@ -1725,9 +1713,9 @@
                     :before-address before-address)
                    (seg-hooks segment))))
       (handler-case
-          (do-debug-fun-blocks (block debug-fun)
+          (sb-di:do-debug-fun-blocks (block debug-fun)
             (let ((first-location-in-block-p t))
-              (do-debug-block-locations (loc block)
+              (sb-di:do-debug-block-locations (loc block)
                 (let ((pc (sb-di::compiled-code-location-pc loc)))
 
                   ;; Put blank lines in at block boundaries
@@ -1742,7 +1730,7 @@
 
                   ;; Print out corresponding source; this information is not
                   ;; all that accurate, but it's better than nothing
-                  (unless (zerop (code-location-form-number loc))
+                  (unless (zerop (sb-di:code-location-form-number loc))
                     (multiple-value-bind (form new)
                         (get-different-source-form loc 0 sfcache)
                       (when new
@@ -1755,7 +1743,7 @@
                                 (unless at-block-begin
                                   (terpri stream))
                                 (format stream ";;; [~W] "
-                                        (code-location-form-number
+                                        (sb-di:code-location-form-number
                                          loc))
                                 (prin1-short form stream)
                                 (terpri stream)
@@ -1779,7 +1767,7 @@
                                          live-set)))
                              dstate))))
                   ))))
-        (no-debug-blocks () nil)))))
+        (sb-di:no-debug-blocks () nil)))))
 
 ;;; Disabled because it produces poor annotations, especially around
 ;;; macros.
@@ -1839,10 +1827,15 @@
                         (when first-block-seen-p
                           (return)))
                        ((eq kind nil)
-                        (when nil-block-seen-p
-                          (return))
-                        (when first-block-seen-p
-                          (setf nil-block-seen-p t))))
+                        (let ((name (sb-c::compiled-debug-fun-name fmap-entry)))
+                          (cond ((and (typep name '(cons (eql sb-impl::specialized-xep)))
+                                      (eq (%fun-name function)
+                                          (second name)))
+                                 (setf first-block-seen-p t))
+                                (nil-block-seen-p
+                                 (return))
+                                (first-block-seen-p
+                                 (setf nil-block-seen-p t))))))
                  (setf last-debug-fun
                        (sb-di::make-compiled-debug-fun fmap-entry code)))))))
         (let ((max-offset (%code-text-size code)))
@@ -1960,7 +1953,8 @@
      (lambda (chunk inst)
        (declare (type dchunk chunk) (type instruction inst))
        (awhen (inst-printer inst)
-         (funcall it chunk inst stream dstate)))
+         (funcall it chunk inst stream dstate)
+         (setf (dstate-previous-chunk dstate) chunk)))
      segment
      dstate
      stream)))
@@ -1977,18 +1971,19 @@
           (last (car (last segments))))
       (flet ((print-segment-name (segment)
                (let* ((debug-fun (seg-debug-fun segment))
-                      (name (and debug-fun (debug-fun-name debug-fun))))
+                      (name (and debug-fun (sb-di:debug-fun-name debug-fun))))
                  (when name
-                   (format stream " ~Vt ; " *disassem-note-column*)
-                   (case (sb-c::compiled-debug-fun-kind
-                          (sb-di::compiled-debug-fun-compiler-debug-fun debug-fun))
-                     (:external
-                      (format stream "(XEP ~s)" name))
-                     (:optional
-                      (format stream "(&OPTIONAL ~s)" name))
-                     (:more
-                      (format stream "(&MORE ~s)" name))
-                     (t (prin1 name stream)))))))
+                   (format stream " ~Vt " *disassem-note-column*)
+                   (pprint-logical-block (stream nil :per-line-prefix "; ")
+                     (case (sb-c::compiled-debug-fun-kind
+                            (sb-di::compiled-debug-fun-compiler-debug-fun debug-fun))
+                       (:external
+                        (format stream "(XEP ~s)" name))
+                       (:optional
+                        (format stream "(&OPTIONAL ~s)" name))
+                       (:more
+                        (format stream "(&MORE ~s)" name))
+                       (t (prin1 name stream))))))))
         ;; One origin per segment is printed. As with the per-line display,
         ;; the segment is thought of as immovable for rendering of addresses,
         ;; though in fact the disassembler transiently allows movement.
@@ -2040,7 +2035,7 @@
          (list it)))
       (sb-pcl::%method-function
        ;; user's code is in the fast-function
-       (cons fun (recurse (sb-pcl::%method-function-fast-function fun))))
+       (recurse (sb-pcl::%method-function-fast-function fun)))
       (funcallable-instance
        (list (%funcallable-instance-fun fun)))
       (function
@@ -2153,7 +2148,8 @@
         (let* ((base (- (get-lisp-obj-address object) sb-vm:other-pointer-lowtag))
                (insts (code-instructions object)))
         (format stream "~&; Base: ~x Data: ~x~%" base (sap-int insts))))
-      (disassemble-code-component thing :stream stream)))))
+      (disassemble-code-component thing :stream stream))))
+  object)
 
 ;;;; code to disassemble assembler segments
 
@@ -2227,14 +2223,10 @@
       (let ((code sb-fasl:*assembler-routines*))
         (invert (sb-fasl::%asm-routine-table code)
                 (lambda (x) (sap-int (sap+ (code-instructions code) (car x)))))))
-    (dovector (name sb-vm::+all-static-fdefns+)
-      ;; ENTER-ALIEN-CALLBACK is not fboundp until src/code/alien-callback
-      ;; is compiled, so don't fail in function-raw-address.
-      (when (fboundp name)
-        (let ((address
-                #+(and x86-64 immobile-code) (sb-vm::function-raw-address name :rel32)
-                #-(and x86-64 immobile-code) (+ sb-vm:nil-value (sb-vm:static-fun-offset name))))
-          (setf (gethash address addr->name) name))))
+    #-linkage-space
+    (dovector (name sb-vm::+static-fdefns+)
+      (let ((address (+ sb-vm:nil-value (sb-vm:static-fun-offset name))))
+        (setf (gethash address addr->name) name)))
     ;; Not really a routine, but it uses the similar logic for annotations
     #+(and sb-safepoint (not x86-64))
     (setf (gethash (- sb-vm:static-space-start sb-vm:gc-safepoint-trap-offset) addr->name)
@@ -2320,7 +2312,11 @@
 (defun note (note dstate)
   (declare (type (or string function) note)
            (type disassem-state dstate))
-  (setf (dstate-notes dstate) (nconc (dstate-notes dstate) (list note))))
+  (let ((notes (dstate-notes dstate)))
+    (setf (dstate-notes dstate) (typecase notes
+                                  (null note)
+                                  (cons (nconc notes (list note)))
+                                  (t (list notes note))))))
 
 (defun prin1-quoted-short (thing stream)
   (if (self-evaluating-p thing)
@@ -2366,7 +2362,7 @@
                 ;; x86-64 and arm64 do not have a code-tn, but they behave like ppc64
                 ;; in that the displacement is relative to the base of the code.
                 (let ((addr (+ location
-                               #-(or x86-64 ppc64 arm64) sb-vm:other-pointer-lowtag)))
+                               #-(or x86-64 ppc64 arm64 arm) sb-vm:other-pointer-lowtag)))
                   (values addr (ash addr (- sb-vm:word-shift)))))
                (:absolute
                 ;; Concerning object movement:
@@ -2513,7 +2509,7 @@
          (find-valid-storage-location offset sc-name dstate)))
     (when storage-location
       (note (lambda (stream)
-              (princ (debug-var-symbol
+              (princ (sb-di:debug-var-symbol
                       (aref (storage-info-debug-vars
                              (seg-storage-info (dstate-segment dstate)))
                             storage-location))
@@ -2537,7 +2533,7 @@
       (note (lambda (stream)
               (format stream "~A = ~S"
                       assoc-with
-                      (debug-var-symbol
+                      (sb-di:debug-var-symbol
                        (aref (dstate-debug-vars dstate)
                              storage-location))))
             dstate)
@@ -2566,12 +2562,13 @@
 (defun get-random-tn-name (sc+offset)
   (let ((sc (sb-c:sc+offset-scn sc+offset))
         (offset (sb-c:sc+offset-offset sc+offset)))
-    (if (= sc sb-vm:immediate-sc-number)
-        (princ-to-string offset)
-        (sb-c:location-print-name
-         (sb-c:make-random-tn :kind :normal
-                              :sc (svref sb-c:*backend-sc-numbers* sc)
-                              :offset offset)))))
+    (cond ((= sc sb-vm:immediate-sc-number)
+           (princ-to-string offset))
+          ((= sc sb-vm::negative-immediate-sc-number)
+           (princ-to-string (- offset)))
+          (t
+           (sb-c:location-print-name
+            (sb-c:make-random-tn (svref sb-c:*backend-sc-numbers* sc) offset))))))
 
 ;;; When called from an error break instruction's :DISASSEM-CONTROL (or
 ;;; :DISASSEM-PRINTER) function, will correctly deal with printing the

@@ -62,6 +62,7 @@
   (setf (sb-int:system-package-p *package*) t))
 
 (defvar *gmp-disabled* nil)
+(declaim (sb-ext:always-bound *gmp-disabled*))
 
 (defconstant +bignum-raw-area-offset+
   (- (* sb-vm:bignum-digits-offset sb-vm:n-word-bytes)
@@ -97,17 +98,15 @@
 
 ;;; types and initialization
 
-(define-alien-type gmp-limb
-  #-(and win32 x86-64) unsigned-long
-  #+(and win32 x86-64) unsigned-long-long)
+(define-alien-type gmp-limb word)
 
 (deftype ui ()
-  #-(and win32 x86-64) 'sb-vm:word
-  #+(and win32 x86-64) '(unsigned-byte 32))
+  #-(and win32 64-bit) 'sb-vm:word
+  #+(and win32 64-bit) '(unsigned-byte 32))
 
 (deftype si ()
-  #-(and win32 x86-64) 'sb-vm:signed-word
-  #+(and win32 x86-64) '(signed-byte 32))
+  #-(and win32 64-bit) 'sb-vm:signed-word
+  #+(and win32 64-bit) '(signed-byte 32))
 
 (define-alien-type nil
     (struct gmpint
@@ -345,7 +344,7 @@ pre-allocated bignum. The allocated bignum-length must be (1+ COUNT)."
 (defmacro with-mpz-results (pairs &body body)
   (loop for (gres size) in pairs
         for res = (gensym "RESULT")
-        collect `(when (> ,size sb-kernel:maximum-bignum-length)
+        collect `(when (> ,size sb-bignum:maximum-bignum-length)
                    (error "Size of result exceeds maxim bignum length")) into checks
         collect `(,gres (struct gmpint)) into declares
         collect `(,res (allocate-bignum ,size))
@@ -405,7 +404,7 @@ pre-allocated bignum. The allocated bignum-length must be (1+ COUNT)."
         collect `(__gmpz_init (addr ,gres)) into inits
         collect `(,size (abs (slot ,gres 'mp_size)))
           into resinits
-        collect `(when (> ,size (1- sb-kernel:maximum-bignum-length))
+        collect `(when (> ,size (1- sb-bignum:maximum-bignum-length))
                    (error "Size of result exceeds maxim bignum length")) into checks
         collect `(,res (allocate-bignum (1+ ,size)))
           into resallocs
@@ -962,21 +961,26 @@ pre-allocated bignum. The allocated bignum-length must be (1+ COUNT)."
   (declare (inline mpz-mul-2exp mpz-pow)
            (optimize (sb-c:verify-arg-count 0)))
   (cond
-    ((or (and (integerp base)
-              (< (abs power) 1000)
-              (< (blength base) 4))
-         (member base '(0 1 -1))
+    ((or (not (typep power '(integer #.(1+ most-negative-fixnum) #.most-positive-fixnum)))
+         (if (integerp base)
+             (and
+              (< (blength base) 4)
+              (typep power '(signed-byte 10)))
+             ;; EXPT dispatches to INTEXP for a (COMPLEX RATIONAL) base as well,
+             ;; and MPZ-POW below only takes an integer.
+             (not (typep base 'ratio)))
          *gmp-disabled*)
      (orig-intexp base power))
     (t
-     (check-type power (integer #.(1+ most-negative-fixnum) #.most-positive-fixnum))
      (cond ((minusp power)
-            (/ (gmp-intexp base (- power))))
+            (let ((abs-power (- power)))
+              (sb-kernel:build-ratio (sb-ext:truly-the integer (gmp-intexp (denominator base) abs-power))
+                                     (sb-ext:truly-the integer (gmp-intexp (numerator base) abs-power)))))
            ((eql base 2)
             (mpz-mul-2exp 1 power))
            ((typep base 'ratio)
-            (sb-kernel::%make-ratio (gmp-intexp (numerator base) power)
-                                    (gmp-intexp (denominator base) power)))
+            (sb-kernel::%make-ratio (sb-ext:truly-the integer (gmp-intexp (numerator base) power))
+                                    (sb-ext:truly-the integer (gmp-intexp (denominator base) power))))
            (t
             (mpz-pow base power))))))
 

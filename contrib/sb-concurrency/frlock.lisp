@@ -101,31 +101,32 @@ Readers gain entry to protected regions without waiting, but need to retry if
 a writer operated inside the region while they were reading. This makes frlocks
 very efficient when readers are much more common than writers.
 
-FRlocks are NOT suitable when it is not safe at all for readers and writers to
-operate on the same data in parallel: they provide consistency, not exclusion
-between readers and writers. Hence using an frlock to eg. protect an SBCL
-hash-table is unsafe. If multiple readers operating in parallel with a writer
-would be safe but inconsistent without a lock, frlocks are suitable.
+FRlocks are _not_ suitable when it is not safe at all for readers and writers
+to operate on the same data in parallel: they provide consistency, not
+exclusion between readers and writers. Hence using an frlock to e.g. protect
+an SBCL hash-table is unsafe. If multiple readers operating in parallel with
+a writer would be safe but inconsistent without a lock, frlocks are suitable.
 
 The recommended interface to use is FRLOCK-READ and FRLOCK-WRITE, but those
 needing it can also use a lower-level interface.
 
 Example:
 
-  ;; Values returned by FOO are always consistent so that
-  ;; the third value is the sum of the two first ones.
-  (let ((a 0)
-        (b 0)
-        (c 0)
-        (lk (make-frlock)))
-    (defun foo ()
-       (frlock-read (lk) a b c))
-    (defun bar (x y)
-       (frlock-write (lk)
-         (setf a x
-               b y
-               c (+ x y)))))
-"
+    ;; Values returned by FOO are always consistent so that
+    ;; the third value is the sum of the two first ones.
+    (let ((a 0)
+          (b 0)
+          (c 0)
+          (lk (make-frlock)))
+      (defun foo ()
+         (frlock-read (lk) a b c))
+      (defun bar (x y)
+         (frlock-write (lk)
+           (setf a x
+                 b y
+                 c (+ x y)))))"
+  .
+  #-new-frlock (
   (mutex (make-mutex :name "FRLock mutex") :type mutex :read-only t)
   ;; Using FIXNUM counters makes sure we don't need to cons a bignum
   ;; for the return value, ever.
@@ -135,6 +136,12 @@ Example:
   ;; an epoch marker to keep track of that.
   (epoch (list t) :type cons)
   (name nil))
+
+  #+new-frlock (
+  (mutex (make-mutex :name "FRLock mutex") :type mutex :read-only t)
+  (counter 0 :type sb-vm:word)
+  (name nil)))
+
 (declaim (sb-ext:freeze-type frlock))
 
 (setf (documentation 'frlock-name 'function)
@@ -145,6 +152,41 @@ Example:
   "Returns a new FRLOCK with NAME."
   (%make-frlock name))
 
+#+new-frlock
+(progn
+(defmacro frlock-write ((frlock) &body body)
+  "Executes BODY while holding FRLOCK for writing."
+  (let ((the-frlock (make-symbol "FRLOCK")))
+    `(let ((,the-frlock (the frlock ,frlock)))
+       (with-system-mutex ((frlock-mutex ,the-frlock))
+         (atomic-incf (frlock-counter ,the-frlock))
+         (sb-thread:barrier (:write))
+         ,@body
+         (sb-thread:barrier (:write))
+         (atomic-incf (frlock-counter ,the-frlock)))
+       (values))))
+(defmacro frlock-read ((frlock) &body value-forms)
+  "Evaluates VALUE-FORMS under FRLOCK until a consistent state
+is observed, and return the results as multiple values."
+  (let ((syms (make-gensym-list (length value-forms)))
+        (the-frlock (make-symbol "FRLOCK"))
+        (stamp (make-symbol "STAMP")))
+    `(let ((,the-frlock (the frlock ,frlock)))
+       (loop
+        (let ((,stamp (frlock-counter ,the-frlock)))
+          ;; Evaluate results only if state is potentially consistent,
+          ;; i.e. not in the middle of a write. A write may subsequently
+          ;; start, but that is detected after evaluating the forms.
+          (unless (logtest ,stamp 1)
+            (barrier (:read))
+            (let ,(mapcar 'list syms value-forms)
+              (barrier (:compiler)) ; probably effectless?
+              (barrier (:read))
+              (when (= (frlock-counter ,the-frlock) ,stamp)
+                (return (values ,@syms)))))))))))
+
+#-new-frlock
+(progn
 (declaim (inline frlock-read-begin))
 (defun frlock-read-begin (frlock)
   "Start a read sequence on FRLOCK. Returns a read-token and an epoch to be
@@ -169,14 +211,13 @@ Using FRLOCK-READ instead is recommended.
 
 Example:
 
-  (multiple-value-bind (t0 e0) (frlock-read-begin *fr*)
-    (let ((a (get-a))
-          (b (get-b)))
-      (multiple-value-bind (t1 e1) (frlock-read-end *fr*)
-        (if (and (eql t0 t1) (eql e0 e1))
-            (list :a a :b b)
-            :aborted))))
-"
+    (multiple-value-bind (t0 e0) (frlock-read-begin *fr*)
+      (let ((a (get-a))
+            (b (get-b)))
+        (multiple-value-bind (t1 e1) (frlock-read-end *fr*)
+          (if (and (eql t0 t1) (eql e0 e1))
+              (list :a a :b b)
+              :aborted))))"
   (barrier (:read))
   (values (frlock-pre-counter frlock)
           (frlock-epoch frlock)))
@@ -204,7 +245,7 @@ set, and returns that as multiple values."
       ;; 0, they will still be holding on to the old epoch. While it is
       ;; extremely unlikely, it isn't quite "not before heath death of the
       ;; universe" stuff: a 30 bit counter can roll over in a couple of
-      ;; seconds -- and a thread can easily be interrupted by eg. a timer for
+      ;; seconds -- and a thread can easily be interrupted by e.g. a timer for
       ;; that long, so a pathological system could be have a thread in a
       ;; danger-zone every second. Run that system for a year, and it would
       ;; have a 1 in 3 chance of hitting the incipient bug. Adding an epoch
@@ -225,7 +266,7 @@ set, and returns that as multiple values."
 (defun grab-frlock-write-lock (frlock &key (wait-p t) timeout)
   "Acquires FRLOCK for writing, invalidating existing and future read-tokens
 for the duration. Returns T on success, and NIL if the lock wasn't acquired
-due to eg. a timeout. Using FRLOCK-WRITE instead is recommended."
+due to e.g. a timeout. Using FRLOCK-WRITE instead is recommended."
   (without-interrupts
     (allow-with-interrupts (%%grab-frlock-write-lock frlock wait-p timeout))))
 
@@ -252,3 +293,4 @@ instead is recommended."
                   (with-local-interrupts ,@body))
              (when ,got-it
                (release-frlock-write-lock ,frlock))))))))
+) ; end PROGN

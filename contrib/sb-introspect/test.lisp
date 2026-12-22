@@ -85,6 +85,11 @@
 
 (sb-alien:define-alien-variable ("errno" test-alien-var) sb-alien:int)
 
+(sb-alien:define-alien-callable alien-comparator sb-alien:int
+  ((p1 (* t)) (p2 (* t)))
+  (- (sb-alien:deref (sb-alien:cast p1 (* sb-alien:int)))
+     (sb-alien:deref (sb-alien:cast p2 (* sb-alien:int)))))
+
 (define-condition test-condition (error)
   ((a :reader condition-slot-reader
       :writer condition-slot-writer)))
@@ -95,3 +100,11 @@
     (x)))
 
 (defun 0-debug (a b c) (declare (optimize (debug 0))) (+ a b c))
+
+(defvar *x* 1)
+
+(eval-when (:compile-toplevel)
+  (declaim (optimize (debug 0))))
+
+(deftype 0-debug-type ()
+  `(member ,*x*))

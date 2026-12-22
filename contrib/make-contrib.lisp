@@ -46,6 +46,15 @@
           (unless (= result 0) (error "C execution failed")))))))
 
 (defparameter +genfile+ "generated-constants")
+
+(defun resolve-up-directory-components (pathname-directory)
+  (let ((result ()))
+    (dolist (c pathname-directory)
+      (if (eq c :up)
+          (pop result)
+          (push c result)))
+    (nreverse result)))
+
 (defun logicalize (path generated)
   (make-pathname :host "SYS"
                  :directory
@@ -53,8 +62,9 @@
                          (if generated
                              (list "OBJ" "FROM-SELF" "CONTRIB" *system*)
                              (list* "CONTRIB"
-                                    (append (last (pathname-directory *default-pathname-defaults*))
-                                            (cdr (pathname-directory path))))))
+                                    (resolve-up-directory-components
+                                     (append (last (pathname-directory *default-pathname-defaults*))
+                                             (cdr (pathname-directory path)))))))
                  :name (pathname-name path)
                  :type (pathname-type path)))
 
@@ -69,6 +79,8 @@
                   (search "MPFR" s))))))
 
 (defun perform (defsystem)
+  (when (member :sb-cover-for-internals sb-impl:+internal-features+)
+    (proclaim '(optimize sb-c::store-coverage-data)))
   (let* ((specified-sources (getf defsystem :components))
          ;; This path is basically arbitrary. I wanted to avoid creating
          ;; another directory under "obj/" but alas ...
@@ -83,10 +95,15 @@
                 (merge-pathnames "**/*.*" (truename "../../obj/")))
           (logical-pathname-translations "SYS"))
     (sb-int:collect ((alien-constants) (flattened-sources) (fasls))
-      (with-open-file (f (merge-pathnames "module-setup.lisp" objdir)
-                         :direction :output :if-exists :supersede)
-        (format f "~{(require \"~A\")~%~}" *deps*))
-      (flattened-sources `(t "module-setup"))
+      ;; obviously this should be declarative, somehow, but meh.
+      (let ((runtime-deps
+             (cond ((string= (second defsystem) "sb-md5") nil)
+                   (t *deps*))))
+        (when runtime-deps
+          (let ((fasl (sb-c:compile-form-to-file
+                       `(progn ,@(mapcar (lambda (x) `(require ,(string x))) runtime-deps))
+                       (merge-pathnames "module-setup" objdir))))
+            (flattened-sources `(t ,fasl)))))
       ;; Compile all files serially. :depends-on is just documentation for the user
       (sb-int:named-let flatten ((prefix "") (sources specified-sources))
         (dolist (source sources)
@@ -115,11 +132,10 @@
                  (unless (alien-constants) ; add in a source file
                    (flattened-sources `(t ,+genfile+)))
                  (alien-constants (cons specfile package))))))))
-      (with-open-file (f (merge-pathnames "module-provide.lisp" objdir)
-                         :direction :output :if-exists :supersede)
-        (format f "(provide \"~A\")~%" (string-upcase *system*)))
-      (flattened-sources `(t "module-provide"))
-
+      (let ((fasl (sb-c:compile-form-to-file
+                   `(provide ,(string-upcase *system*))
+                   (merge-pathnames "module-provide" objdir))))
+        (flattened-sources `(t ,fasl)))
       (when (alien-constants)
         (load "../sb-grovel/defpackage") ; faster to interpret than compile
         (let ((*evaluator-mode* :compile)) (load "../sb-grovel/def-to-lisp"))
@@ -128,20 +144,26 @@
         ;; foreign-glue contains macros needed to compile the generated file
         (let ((*evaluator-mode* :compile)) (load "../sb-grovel/foreign-glue")))
       (let (wcu-warnings)
+        ;; SETQ is fine, we're going to exit this image soon enough
+        (setq sb-ext:*derive-function-types* t)
         (handler-bind (((and warning (not style-warning))
                         (lambda (c)
                           (unless (ignorable-warning-p c)
                             (push c wcu-warnings)))))
           (with-compilation-unit ()
             (loop for (generated-p stem) in (flattened-sources)
-             do
-                (format t "Compile-File ~S~%" stem)
-                (multiple-value-bind (output warnings errors)
-                    (compile-file (logicalize stem generated-p)
-                                  :output-file (format nil "~A~A.fasl" objdir stem))
-                  (when (or warnings errors) (sb-sys:os-exit 1))
-                  (fasls output)
-                  (load output)))))
+             do (let ((fasl
+                        (if (string= (pathname-type stem) "fasl")
+                            stem
+                            (multiple-value-bind (output warnings errors)
+                                (compile-file
+                                 (logicalize stem generated-p)
+                                 :output-file (ensure-directories-exist
+                                               (merge-pathnames stem objdir)))
+                              (when (or warnings errors) (sb-sys:os-exit 1))
+                              output))))
+                  (fasls fasl)
+                  (load fasl)))))
         ;; Deferred warnings occur *after* exiting the W-C-U body.
         ;; See also lp#1078460 - "unknown variable" is not really ever resolved.
         (when wcu-warnings (sb-sys:os-exit 1)))

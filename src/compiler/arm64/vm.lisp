@@ -18,18 +18,13 @@
 
 ;;;; register specs
 
-(defvar *register-names* (make-array 32 :initial-element nil))
+(defglobal *register-names* (make-array 32 :initial-element nil))
 
 (macrolet ((defreg (name offset)
              (let ((offset-sym (symbolicate name "-OFFSET")))
                `(progn
                   (defconstant ,offset-sym ,offset)
-                  (setf (svref *register-names* ,offset-sym) ,(symbol-name name)))))
-
-           (defregset (name &rest regs)
-             `(defglobal ,name
-                  (list ,@(mapcar #'(lambda (name)
-                                      (symbolicate name "-OFFSET")) regs)))))
+                  (setf (svref *register-names* ,offset-sym) ,(symbol-name name))))))
 
   (defreg nl0 0)
   (defreg nl1 1)
@@ -50,24 +45,22 @@
   (defreg r5 15)
   (defreg r6 16)
   (defreg r7 17)
-  (defreg #-darwin r8 #+darwin reserved 18)
+  ;; x18 is reserved on Darwin (macOS) and Windows (TEB pointer)
+  (defreg #-(or darwin win32) r8 #+(or darwin win32) reserved 18)
   (defreg r9 19)
 
-  (defreg #+darwin r8 #-darwin r10 20)
-  #+sb-thread
-  (defreg thread 21)
-  #-sb-thread
-  (defreg r11 21)
+  (defreg r10 20)
+  (defreg #+sb-thread thread #-sb-thread r11 21)
 
   (defreg lexenv 22)
 
   (defreg nargs 23)
   (defreg nfp 24)
   (defreg ocfp 25)
-  (defreg cfp 26)
+  (defreg null 26)
   (defreg csp 27)
   (defreg cardtable 28) ; preserved across C calls
-  (defreg null 29)
+  (defreg cfp 29)
   (defreg lr 30)
   (defreg nsp 31)
   (defreg zr 31)
@@ -76,7 +69,7 @@
       null cfp nsp lr)
 
   (defregset descriptor-regs
-      r0 r1 r2 r3 r4 r5 r6 r7 r8 r9 #-darwin r10 #-sb-thread r11 lexenv)
+      r0 r1 r2 r3 r4 r5 r6 r7 #-(or darwin win32) r8 r9 r10 #-sb-thread r11 lexenv)
 
   ;; nl9 can't be selected by PACK as it is a freely usable temp reg
   (defregset non-descriptor-regs
@@ -84,7 +77,7 @@
 
   (defregset boxed-regs
       r0 r1 r2 r3 r4 r5 r6
-      r7 r8 r9 #-darwin r10 #-sb-thread r11 lexenv)
+      r7 #-(or darwin win32) r8 r9 r10 #-sb-thread r11 lexenv)
 
   ;; registers used to pass arguments
   ;;
@@ -92,11 +85,19 @@
   (defconstant register-arg-count 4)
   ;; names and offsets for registers used to pass arguments
   (defregset *register-arg-offsets*  r0 r1 r2 r3)
-  (defparameter *register-arg-names* '(r0 r1 r2 r3))
-  (defregset *descriptor-args* r0 r1 r2 r3 r4 r5 r6 r7 r8 r9)
+  (defconstant-eqx register-arg-names '(r0 r1 r2 r3) #'equal)
+  (defregset *descriptor-args* r0 r1 r2 r3 r4 r5 r6 r7 #-(or darwin win32) r8 r9 r10)
   (defregset *non-descriptor-args* nl0 nl1 nl2 nl3 nl4 nl5 nl6 nl7 nl8)
-  (defglobal *float-regs* (loop for i below 32 collect i)))
 
+  (defconstant float-reg-count 32))
+
+(defglobal *128-regs* (loop with regs = non-descriptor-regs
+                            while regs
+                            when (let ((reg (pop regs)))
+                                   (when (eql (1+ reg) (car regs))
+                                     (pop regs)
+                                     reg))
+                            collect it))
 
 ;;;; SB and SC definition:
 
@@ -113,7 +114,6 @@
   ;; Non-immediate contstants in the constant pool
   (constant constant)
 
-  ;; Anything else that can be an immediate.
   (immediate immediate-constant)
 
   ;; **** The stacks.
@@ -144,16 +144,23 @@
 
   (32-bit-reg registers
               :locations #.(loop for i below 32 collect i))
-
   ;; The non-descriptor stacks.
   (signed-stack non-descriptor-stack)    ; (signed-byte 64)
   (unsigned-stack non-descriptor-stack)  ; (unsigned-byte 64)
+
+  (signed-128-stack non-descriptor-stack :element-size 2)
   (character-stack non-descriptor-stack) ; non-descriptor characters.
   (sap-stack non-descriptor-stack)       ; System area pointers.
   (single-stack non-descriptor-stack)    ; single-floats
   (double-stack non-descriptor-stack) ; double floats.
   (complex-single-stack non-descriptor-stack)
   (complex-double-stack non-descriptor-stack :element-size 2 :alignment 2)
+  #+sb-simd-pack
+  (int-neon-stack non-descriptor-stack :element-size 2 :alignment 2)
+  #+sb-simd-pack
+  (double-neon-stack non-descriptor-stack :element-size 2 :alignment 2)
+  #+sb-simd-pack
+  (single-neon-stack non-descriptor-stack :element-size 2 :alignment 2)
 
   ;; **** Things that can go in the integer registers.
 
@@ -183,37 +190,67 @@
                 :save-p t
                 :alternate-scs (unsigned-stack))
 
+  (signed-128-reg registers
+                  :locations #.*128-regs*
+                  ;; :constant-scs (immediate)
+                  :element-size 2
+                  :save-p t
+                  :alternate-scs (signed-128-stack))
+
   ;; Random objects that must not be seen by GC.  Used only as temporaries.
   (non-descriptor-reg registers
                       :locations #.non-descriptor-regs)
 
   ;; **** Things that can go in the floating point registers.
 
-  (single-immediate immediate-constant)
-  (double-immediate immediate-constant)
+  (fp-immediate immediate-constant)
 
   (single-reg float-registers
               :locations #.(loop for i below 32 collect i)
-              :constant-scs (single-immediate)
+              :constant-scs (fp-immediate)
               :save-p t
               :alternate-scs (single-stack))
   (double-reg float-registers
               :locations #.(loop for i below 32 collect i)
-              :constant-scs (double-immediate)
+              :constant-scs (fp-immediate)
               :save-p t
               :alternate-scs (double-stack))
 
   (complex-single-reg float-registers
                       :locations #.(loop for i below 32 collect i)
-                      :constant-scs ()
+                      :constant-scs (fp-immediate)
                       :save-p t
                       :alternate-scs (complex-single-stack))
 
   (complex-double-reg float-registers
                       :locations #.(loop for i below 32 collect i)
-                      :constant-scs ()
+                      :constant-scs (fp-immediate)
                       :save-p t
                       :alternate-scs (complex-double-stack))
+
+  ;; temporary only
+  #+sb-simd-pack
+  (neon-reg float-registers
+           :locations #.(loop for i to 31 collect i))
+  ;; regular values
+  #+sb-simd-pack
+  (int-neon-reg float-registers
+                :locations #.(loop for i to 31 collect i)
+                :constant-scs (fp-immediate)
+                :save-p t
+                :alternate-scs (int-neon-stack))
+  #+sb-simd-pack
+  (double-neon-reg float-registers
+                   :locations #.(loop for i to 31 collect i)
+                   :constant-scs (fp-immediate)
+                   :save-p t
+                   :alternate-scs (double-neon-stack))
+  #+sb-simd-pack
+  (single-neon-reg float-registers
+                   :locations #.(loop for i to 31 collect i)
+                   :constant-scs (fp-immediate)
+                   :save-p t
+                   :alternate-scs (single-neon-stack))
 
   (catch-block control-stack :element-size catch-block-size)
   (unwind-block control-stack :element-size unwind-block-size)
@@ -225,13 +262,11 @@
                (let ((offset-sym (symbolicate name "-OFFSET"))
                      (tn-sym (symbolicate name "-TN")))
                  `(defglobal ,tn-sym
-                   (make-random-tn :kind :normal
-                    :sc (sc-or-lose ',sc)
-                    :offset ,offset-sym)))))
+                   (make-random-tn (sc-or-lose ',sc) ,offset-sym)))))
 
   (defregtn null descriptor-reg)
   (defregtn lexenv descriptor-reg)
-  (defregtn tmp any-reg)
+  (defregtn tmp unsigned-reg)
   (defregtn cardtable any-reg)
 
   (defregtn nargs any-reg)
@@ -243,6 +278,9 @@
   (defregtn lr any-reg)
   #+sb-thread
   (defregtn thread any-reg))
+
+(defglobal wzr-tn (make-random-tn (sc-or-lose '32-bit-reg) zr-offset))
+
 
 ;;; If VALUE can be represented as an immediate constant, then return the
 ;;; appropriate SC number, otherwise return NIL.
@@ -257,22 +295,19 @@
      (if (static-symbol-p value)
          immediate-sc-number
          nil))
-    (double-float
-     double-immediate-sc-number)
-    (single-float
-     single-immediate-sc-number)
+    ((or float (complex float))
+     fp-immediate-sc-number)
     (structure-object
      (when (eq value sb-lockless:+tail+)
-       immediate-sc-number))))
+       immediate-sc-number))
+    #+(and sb-simd-pack (not sb-xc-host))
+    (simd-pack
+     fp-immediate-sc-number)))
 
 (defun boxed-immediate-sc-p (sc)
   (eql sc immediate-sc-number))
 
 ;;;; function call parameters
-
-;;; the SC numbers for register and stack arguments/return values
-(defconstant immediate-arg-scn any-reg-sc-number)
-(defconstant control-stack-arg-scn control-stack-sc-number)
 
 ;;; offsets of special stack frame locations
 (defconstant ocfp-save-offset 0)
@@ -286,11 +321,9 @@
 
 ;;; A list of TN's describing the register arguments.
 ;;;
-(defparameter *register-arg-tns*
+(define-load-time-global *register-arg-tns*
   (mapcar #'(lambda (n)
-              (make-random-tn :kind :normal
-                              :sc (sc-or-lose 'descriptor-reg)
-                              :offset n))
+              (make-random-tn (sc-or-lose 'descriptor-reg) n))
           *register-arg-offsets*))
 
 ;;; This function is called by debug output routines that want a pretty name
@@ -300,9 +333,16 @@
   (let ((sb (sb-name (sc-sb (tn-sc tn))))
         (offset (tn-offset tn)))
     (ecase sb
-      (registers (format nil "~:[~;W~]~A"
-                         (sc-is tn 32-bit-reg)
-                         (svref *register-names* offset)))
+      (registers
+       (sc-case tn
+         (signed-128-reg
+          (format nil "~a/~a"
+                  (svref *register-names* offset)
+                  (svref *register-names* (1+ offset))))
+         (t
+          (format nil "~:[~;W~]~A"
+                  (sc-is tn 32-bit-reg)
+                  (svref *register-names* offset)))))
       (control-stack (format nil "CS~D" offset))
       (non-descriptor-stack (format nil "NS~D" offset))
       (constant (format nil "Const~D" offset))
@@ -312,7 +352,12 @@
                (sc-case tn
                  (single-reg "S")
                  ((double-reg complex-single-reg) "D")
-                 (complex-double-reg "Q"))
+                 ((#+sb-simd-pack neon-reg
+                   #+sb-simd-pack int-neon-reg
+                   #+sb-simd-pack double-neon-reg
+                   #+sb-simd-pack single-neon-reg
+                   complex-double-reg)
+                  "V"))
                offset)))))
 
 (defun primitive-type-indirect-cell-type (ptype)
@@ -320,9 +365,7 @@
   nil)
 
 (defun 32-bit-reg (tn)
-  (make-random-tn :kind :normal
-                  :sc (sc-or-lose '32-bit-reg)
-                  :offset (tn-offset tn)))
+  (make-random-tn (sc-or-lose '32-bit-reg) (tn-offset tn)))
 
 ;;; null-tn will be used for setting it, just check the lowtag
 #+sb-thread
@@ -346,4 +389,7 @@
         bic-fixnum-encode-immediate
         logical-immediate-or-word-mask
         sb-arm64-asm::ldr-str-offset-encodable
+        sb-arm64-asm::ldr-str-8-offset-encodable
+        sb-arm64-asm::ldr-str-16-offset-encodable
+        sb-arm64-asm::ldr-str-32-offset-encodable
         power-of-two-p))

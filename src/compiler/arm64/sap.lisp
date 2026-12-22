@@ -85,7 +85,6 @@
   (:results (int :scs (unsigned-reg)))
   (:result-types unsigned-num)
   (:translate sap-int)
-  (:policy :fast-safe)
   (:generator 1
     (move int sap)))
 
@@ -95,7 +94,6 @@
   (:results (sap :scs (sap-reg)))
   (:result-types system-area-pointer)
   (:translate int-sap)
-  (:policy :fast-safe)
   (:generator 1
     (move sap int)))
 
@@ -107,7 +105,6 @@
   (:arg-types system-area-pointer signed-num)
   (:results (res :scs (sap-reg)))
   (:result-types system-area-pointer)
-  (:policy :fast-safe)
   (:generator 2
     (inst add res ptr offset)))
 
@@ -118,7 +115,6 @@
   (:arg-types system-area-pointer (:constant (satisfies add-sub-immediate-p)))
   (:results (res :scs (sap-reg)))
   (:result-types system-area-pointer)
-  (:policy :fast-safe)
   (:generator 1
     (inst add res ptr offset)))
 
@@ -129,7 +125,6 @@
   (:arg-types system-area-pointer (:constant (satisfies negative-add-sub-immediate-p)))
   (:results (res :scs (sap-reg)))
   (:result-types system-area-pointer)
-  (:policy :fast-safe)
   (:generator 1
     (inst sub res ptr (- offset))))
 
@@ -138,7 +133,6 @@
   (:args (ptr1 :scs (sap-reg))
          (ptr2 :scs (sap-reg)))
   (:arg-types system-area-pointer system-area-pointer)
-  (:policy :fast-safe)
   (:results (res :scs (signed-reg)))
   (:result-types signed-num)
   (:generator 1
@@ -146,11 +140,68 @@
 
 ;;;; mumble-SYSTEM-REF and mumble-SYSTEM-SET
 (macrolet ((def-system-ref-and-set
-               (ref-name set-name sc type size &key signed)
+               (ref-name set-name sc type size offset-test &key signed)
              `(progn
+                ,@(when (implements-cas-sap-ref ref-name)
+                    (multiple-value-bind (load store cas)
+                        (case size
+                          (:byte  (values 'ldaxrb 'stlxrb 'casalb))
+                          (:short (values 'ldaxrh 'stlxrh 'casalh))
+                          (t      (values 'ldaxr  'stlxr 'casal)))
+                      `((define-vop (,(symbolicate "CAS-" ref-name))
+                          (:translate (cas ,ref-name))
+                          (:args (oldval :scs (,sc zero))
+                                 (newval :scs (,sc zero))
+                                 (sap :scs (sap-reg))
+                                 ;; This could accept an immediate 0 to avoid
+                                 ;; the initial ADD but I don't care to optimize it out.
+                                 (offset :scs (signed-reg)))
+                          (:arg-types ,type ,type system-area-pointer signed-num)
+                          (:temporary (:sc unsigned-reg) addr)
+                          (:results (result :scs (,sc) :from :load))
+                          (:result-types ,type)
+                          (:generator 5
+                           (inst add addr sap offset)
+                           LOOP
+                           (inst ,load ,(if (eq size :word) '(32-bit-reg result) 'result) addr)
+                           ;; There is no instruction to perform signed load-acquire-exclusive,
+                           ;; Therefore the loaded value has to get sign-extend in order for CMP not to fail
+                           ;; on negatives. Alternatively there is (I think) a way to make the CMP
+                           ;; do the right thing without this, but one way or another, the result
+                           ;; requires sign-extension.
+                          ,@(when (and signed (neq size :long))
+                              (let ((bits (case size (:byte 8) (:short 16) (t 32))))
+                                `((inst sbfm result result 0 ,(1- bits)))))
+                           (inst cmp ,(if (eq size :long) 'result '(32-bit-reg result))
+                                     ,(if (eq size :long) 'oldval '(32-bit-reg oldval)))
+                           (inst b :ne EXIT)
+                           (inst ,store (32-bit-reg tmp-tn)
+                                 ,(if (eq size :word) '(32-bit-reg newval) 'newval) addr)
+                           (inst cbnz (32-bit-reg tmp-tn) LOOP)
+                           EXIT ; cargo-culted from WORD-INDEX-CAS
+                           (inst clrex)
+                           (inst dmb)))
+                        (define-vop (,(symbolicate "CAS-" ref-name "-8.1"))
+                          (:translate (cas ,ref-name))
+                          (:args (oldval :scs (,sc) :target result)
+                                 (newval :scs (,sc zero))
+                                 (sap :scs (sap-reg))
+                                 (offset :scs (signed-reg)))
+                          (:arg-types ,type ,type system-area-pointer signed-num)
+                          (:temporary (:sc unsigned-reg) addr)
+                          (:results (result :scs (,sc) :from (:argument 0)))
+                          (:result-types ,type)
+                          (:guard (member :arm-v8.1 *backend-subfeatures*))
+                          (:generator 3
+                            (inst add addr sap offset)
+                            (move result oldval)
+                            (inst ,cas ,(if (eq size :word) '(32-bit-reg result) 'result)
+                              ,(if (eq size :word) '(32-bit-reg newval) 'newval) addr)
+                            ,@(when (and signed (neq size :long))
+                                (let ((bits (case size (:byte 8) (:short 16) (t 32))))
+                                  `((inst sbfm result result 0 ,(1- bits))))))))))
                 (define-vop (,ref-name)
                   (:translate ,ref-name)
-                  (:policy :fast-safe)
                   (:args (sap :scs (sap-reg))
                          (offset :scs (signed-reg)))
                   (:arg-types system-area-pointer signed-num)
@@ -162,13 +213,13 @@
                              (:short (if signed 'ldrsh 'ldrh))
                              (:word (if signed 'ldrsw 'ldr))
                              (t 'ldr))
-                      ,(if (eq size :word)
+                      ,(if (and (eq size :word)
+                                (not signed))
                            '(32-bit-reg result)
                            'result)
                       (@ sap offset))))
                 (define-vop (,set-name)
                   (:translate ,set-name)
-                  (:policy :fast-safe)
                   (:args (value :scs (,sc zero))
                          (sap :scs (sap-reg))
                          (offset :scs (signed-reg)))
@@ -184,10 +235,9 @@
                       (@ sap offset))))
                 (define-vop (,(symbolicate ref-name "-C"))
                   (:translate ,ref-name)
-                  (:policy :fast-safe)
                   (:args (sap :scs (sap-reg)))
                   (:info offset)
-                  (:arg-types system-area-pointer (:constant (satisfies ldr-str-offset-encodable)))
+                  (:arg-types system-area-pointer (:constant (satisfies ,offset-test)))
                   (:RESULTS (result :scs (,sc)))
                   (:result-types ,type)
                   (:generator 4
@@ -196,17 +246,17 @@
                              (:short (if signed 'ldrsh 'ldrh))
                              (:word (if signed 'ldrsw 'ldr))
                              (t 'ldr))
-                      ,(if (eq size :word)
+                      ,(if (and (eq size :word)
+                                (not signed))
                            '(32-bit-reg result)
                            'result)
                       (@ sap offset))))
                 (define-vop (,(symbolicate set-name "-C"))
                   (:translate ,set-name)
-                  (:policy :fast-safe)
                   (:args (value :scs (,sc zero))
                          (sap :scs (sap-reg)))
                   (:info offset)
-                  (:arg-types ,type system-area-pointer (:constant (satisfies ldr-str-offset-encodable)))
+                  (:arg-types ,type system-area-pointer (:constant (satisfies ,offset-test)))
                   (:generator 4
                     (inst ,(case size
                              (:byte 'strb)
@@ -217,34 +267,62 @@
                            'value)
                       (@ sap offset)))))))
   (def-system-ref-and-set sap-ref-8 %set-sap-ref-8
-    unsigned-reg positive-fixnum :byte :signed nil)
+    unsigned-reg positive-fixnum :byte ldr-str-8-offset-encodable :signed nil)
   (def-system-ref-and-set signed-sap-ref-8 %set-signed-sap-ref-8
-    signed-reg tagged-num :byte :signed t)
+    signed-reg tagged-num :byte ldr-str-8-offset-encodable :signed t)
   (def-system-ref-and-set sap-ref-16 %set-sap-ref-16
-    unsigned-reg positive-fixnum :short :signed nil)
+    unsigned-reg positive-fixnum :short ldr-str-16-offset-encodable :signed nil)
   (def-system-ref-and-set signed-sap-ref-16 %set-signed-sap-ref-16
-    signed-reg tagged-num :short :signed t)
+    signed-reg tagged-num :short ldr-str-16-offset-encodable :signed t)
   (def-system-ref-and-set sap-ref-32 %set-sap-ref-32
-    unsigned-reg unsigned-num :word :signed nil)
+    unsigned-reg unsigned-num :word ldr-str-32-offset-encodable :signed nil)
   (def-system-ref-and-set signed-sap-ref-32 %set-signed-sap-ref-32
-    signed-reg signed-num :word :signed t)
+    signed-reg signed-num :word ldr-str-32-offset-encodable :signed t)
   (def-system-ref-and-set sap-ref-64 %set-sap-ref-64
-    unsigned-reg unsigned-num :long :signed nil)
+    unsigned-reg unsigned-num :long ldr-str-offset-encodable :signed nil)
   (def-system-ref-and-set signed-sap-ref-64 %set-signed-sap-ref-64
-    signed-reg signed-num :long :signed t)
+    signed-reg signed-num :long ldr-str-offset-encodable :signed t)
   (def-system-ref-and-set sap-ref-sap %set-sap-ref-sap
-    sap-reg system-area-pointer :long)
+    sap-reg system-area-pointer :long ldr-str-offset-encodable)
   (def-system-ref-and-set sap-ref-lispobj %set-sap-ref-lispobj
-    descriptor-reg * :long)
+    descriptor-reg * :long ldr-str-offset-encodable)
   (def-system-ref-and-set sap-ref-single %set-sap-ref-single
-    single-reg single-float :single)
+    single-reg single-float :single ldr-str-32-offset-encodable)
   (def-system-ref-and-set sap-ref-double %set-sap-ref-double
-    double-reg double-float :double))
+    double-reg double-float :double ldr-str-offset-encodable))
+
+(define-vop (%sap-ref-indexed)
+  (:translate %sap-ref-16-indexed %sap-ref-32-indexed %sap-ref-64-indexed)
+  (:args (sap :scs (sap-reg))
+         (index :scs (signed-reg unsigned-reg)))
+  (:arg-types system-area-pointer untagged-num)
+  (:results (result :scs (unsigned-reg)))
+  (:result-types unsigned-num)
+  (:node-var node)
+  (:generator 1
+    (ecase (sb-c::combination-fun-source-name node)
+      (%sap-ref-16-indexed (inst ldrh result (@ sap (extend index :lsl 1))))
+      (%sap-ref-32-indexed (inst ldr (32-bit-reg result) (@ sap (extend index :lsl 2))))
+      (%sap-ref-64-indexed (inst ldr result (@ sap (extend index :lsl 3)))))))
+
+(define-vop (%signed-sap-ref-indexed)
+  (:translate %signed-sap-ref-16-indexed %signed-sap-ref-32-indexed
+              %signed-sap-ref-64-indexed)
+  (:args (sap :scs (sap-reg))
+         (index :scs (signed-reg unsigned-reg)))
+  (:arg-types system-area-pointer untagged-num)
+  (:results (result :scs (signed-reg)))
+  (:result-types signed-num)
+  (:node-var node)
+  (:generator 1
+    (ecase (sb-c::combination-fun-source-name node)
+      (%signed-sap-ref-16-indexed (inst ldrsh result (@ sap (extend index :lsl 1))))
+      (%signed-sap-ref-32-indexed (inst ldrsw result (@ sap (extend index :lsl 2))))
+      (%signed-sap-ref-64-indexed (inst ldr result (@ sap (extend index :lsl 2)))))))
 
 ;;; Noise to convert normal lisp data objects into SAPs.
 (define-vop (vector-sap)
   (:translate vector-sap)
-  (:policy :fast-safe)
   (:args (vector :scs (descriptor-reg)))
   (:results (sap :scs (sap-reg)))
   (:result-types system-area-pointer)

@@ -67,14 +67,14 @@
   (defun get-host-by-name (host-name)
     "Returns a HOST-ENT instance for HOST-NAME or signals a NAME-SERVICE-ERROR.
 HOST-NAME may also be an IP address in dotted quad notation or some other
-weird stuff - see gethostbyname(3) for the details."
+weird stuff -- see `gethostbyname(3)` for the details."
     (sb-int:with-system-mutex (**gethostby-lock** :allow-with-interrupts t)
       (make-host-ent (sockint::gethostbyname host-name))))
 
   (defun get-host-by-address (address)
     "Returns a HOST-ENT instance for ADDRESS, which should be a vector of
- (integer 0 255), or signals a NAME-SERVICE-ERROR. See gethostbyaddr(3)
- for details."
+ `(INTEGER 0 255)`, or signals a NAME-SERVICE-ERROR. See
+ `gethostbyaddr(3)` for details."
     (sb-int:with-system-mutex (**gethostby-lock** :allow-with-interrupts t)
       (sockint::with-in-addr packed-addr ()
         (let ((addr-vector (coerce address 'vector)))
@@ -90,27 +90,28 @@ weird stuff - see gethostbyname(3) for the details."
 
 #+sb-bsd-sockets-addrinfo
 (progn
-  (defun get-host-by-name (node)
-    "Returns a HOST-ENT instance for NODE or signals a NAME-SERVICE-ERROR.
+  (defun get-host-by-name (host-name)
+    "Returns a HOST-ENT instance for HOST-NAME or signals a NAME-SERVICE-ERROR.
 
 Another HOST-ENT instance containing zero, one or more IPv6 addresses
 may be returned as a second return value.
 
-NODE may also be an IP address in dotted quad notation or some other
+HOST-NAME may also be an IP address in dotted quad notation or some other
 weird stuff - see getaddrinfo(3) for the details."
     (declare (optimize speed))
     (sb-alien:with-alien ((info (* sockint::addrinfo)))
       (addrinfo-error-case ("getaddrinfo"
-                            (sockint::getaddrinfo
-                             node nil nil (sb-alien:addr info)))
+                            (sb-sys:without-interrupts
+                              (sockint::getaddrinfo
+                               host-name nil nil (sb-alien:addr info))))
           (let ((host-ent4 (make-instance 'host-ent
-                                          :name node
+                                          :name host-name
                                           :type sockint::af-inet
                                           :aliases nil
                                           :addresses nil))
                 #-win32
                 (host-ent6 (make-instance 'host-ent
-                                          :name node
+                                          :name host-name
                                           :type sockint::af-inet6
                                           :aliases nil
                                           :addresses nil)))

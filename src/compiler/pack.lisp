@@ -374,9 +374,7 @@
          (unless (zerop ,bitmap)
            (loop named #:noname
                  do
-             (let ((.index. (truly-the
-                             (integer 0 (,sb-vm:n-word-bits))
-                             (%primitive sb-vm::unsigned-word-find-first-bit ,bitmap))))
+             (let ((.index. (count-trailing-zeros ,bitmap)))
                ;; BIAS is the bit index in the original LOCATIONS map
                ;; which is at index 0 in BITMAP
                (let ((,location (truly-the sb-vm:finite-sc-offset (+ .index. ,bias))))
@@ -402,6 +400,25 @@
                           for ,location from ,bias to (+ ,bias 7) by ,inc
                           when (logbitp ,location ,bitmap) do (progn ,@body)))
                   (incf ,bias 8))
+         ,result))))
+
+
+(defmacro do-sc-locations-back ((location locations &optional result)
+                                &body body)
+  (let ((bitmap '#:bits)
+        (bias '#:bias))
+    `(let ((,bitmap ,locations)
+           (,bias (- sb-vm:finite-sc-offset-limit 8)))
+       (declare (type sb-vm:finite-sc-offset-map ,bitmap))
+       (declare (type (integer -8 ,sb-vm:finite-sc-offset-limit) ,bias))
+       (block nil
+         (loop named #:outer repeat (/ sb-vm:finite-sc-offset-limit 8)
+               do (when (ldb-test (byte 8 ,bias) ,bitmap)
+                    ;; scan 8 bits starting at BIAS from highest to lowest
+                    (loop named #:inner
+                          for ,location downfrom (+ ,bias 7) to ,bias
+                          when (logbitp ,location ,bitmap) do (progn ,@body)))
+                  (decf ,bias 8))
          ,result))))
 
 ;;; If load TN packing fails, try to give a helpful error message. We
@@ -472,7 +489,7 @@
 ;;;; register saving
 
 (declaim (start-block optimized-emit-saves emit-saves assign-tn-costs
-                      pack-save-tn))
+                      pack-save-tn pack-wired-tns))
 
 ;;; Do stuff to note that TN is spilled at VOP for the debugger's benefit.
 (defun note-spilled-tn (tn vop)
@@ -634,14 +651,25 @@
   (declare (type ir2-block block))
   (do ((vop (ir2-block-start-vop block) (vop-next vop)))
       ((null vop))
-    (when (eq (vop-info-save-p (vop-info vop)) t)
-      (do-live-tns (tn (vop-save-set vop) block)
-        (when (and (sc-save-p (tn-sc tn))
-                   (not (eq (tn-kind tn) :component))
-                   ;; Ignore closed over but not read values (due to
-                   ;; type propagation)
-                   (tn-offset tn))
-          (basic-save-tn tn vop)))))
+    (case (vop-info-save-p (vop-info vop))
+      ((t)
+       (do-live-tns (tn (vop-save-set vop) block)
+         (when (and (sc-save-p (tn-sc tn))
+                    (not (eq (tn-kind tn) :component))
+                    ;; Ignore closed over but not read values (due to
+                    ;; type propagation)
+                    (tn-offset tn))
+           (basic-save-tn tn vop))))
+      #+sb-simd-pack-512
+      (:avx512
+       (do-live-tns (tn (vop-save-set vop) block)
+         (when (and (sc-save-p (tn-sc tn))
+                    (not (eq (tn-kind tn) :component))
+                    ;; Ignore closed over but not read values (due to
+                    ;; type propagation)
+                    (tn-offset tn)
+                    (sb-vm::avx512-tn-p tn))
+           (basic-save-tn tn vop))))))
 
   (values))
 
@@ -857,7 +885,8 @@
                     ;; will lead to race conditions in the debugger
                     ;; involving backtraces from asynchronous
                     ;; interrupts.
-                    (setf (tn-sc tn) (tn-sc save-tn))))
+                    (setf (tn-offset tn) (tn-offset save-tn)
+                          (tn-sc tn) (tn-sc save-tn))))
                 (decf (tn-cost tn) penalty))))))
 
       (do ((tn (ir2-component-normal-tns (component-info component))
@@ -872,6 +901,38 @@
               ((null ref))
             (incf cost (+ write-cost (vop-depth-cost (tn-ref-vop ref)))))
           (setf (tn-cost tn) cost))))))
+
+(defun pack-wired-tns (2comp &optional callback)
+  (flet (#-fp-and-pc-standard-save
+         (save-tn-p (tn)
+           (let ((save-tn (tn-save-tn tn)))
+             (and save-tn (eq (tn-kind save-tn) :specified-save)))))
+    ;; First, pack wired-tns without :specified-save
+    (do ((tn (ir2-component-wired-tns 2comp) (tn-next tn)))
+        ((null tn))
+      (unless (or (eq (tn-kind tn) :arg-pass)
+                  #-fp-and-pc-standard-save
+                  (save-tn-p tn))
+        (pack-wired-tn tn)
+        (when callback
+          (funcall callback tn))))
+    ;; Now that the conflicts are populated, unwire any conflicting
+    ;; specified-save tns to their save location
+    #-fp-and-pc-standard-save
+    (do ((tn (ir2-component-wired-tns 2comp) (tn-next tn)))
+        ((null tn))
+      ;; The return address register might be wired and span the whole
+      ;; environment, if it conflicts with something put it into its
+      ;; specified save and unwire
+      (cond ((not (save-tn-p tn)))
+            ((conflicts-in-sc tn (tn-sc tn) (tn-offset tn))
+             (sb-c::deletef-in tn-next (ir2-component-wired-tns 2comp) tn)
+             (setf (tn-offset tn) (tn-offset (tn-save-tn tn))
+                   (tn-sc tn) (tn-sc (tn-save-tn tn))))
+            (t
+             (pack-wired-tn tn)
+             (when callback
+               (funcall callback tn)))))))
 
 ;;; If we're not assigning costs, and on a system where it matters, go
 ;;; through and force TNs with specified save locations (OCFP and LRA
@@ -893,7 +954,8 @@
               ;; lead to some useless loads in some code, and
               ;; race conditions in the debugger involving
               ;; backtraces from asynchronous interrupts.
-              (setf (tn-sc tn) (tn-sc save-tn)))))))))
+              (setf (tn-offset tn) (tn-offset save-tn)
+                    (tn-sc tn) (tn-sc save-tn)))))))))
 
 (declaim (end-block))
 
@@ -1283,11 +1345,15 @@
                (load-scs (svref (car scs)
                                 (sc-number
                                  (tn-sc (or load-tn tn))))))
-          (if load-tn
-              (aver (eq load-scs t))
-              (unless (eq load-scs t)
-                (setf (tn-ref-load-tn op)
-                      (pack-load-tn load-scs op))))))))
+          (cond (load-tn
+                 (aver (eq load-scs t)))
+                (t
+                 ;; conditional sc
+                 (when (functionp load-scs)
+                   (setf load-scs (funcall load-scs tn)))
+                 (unless (eq load-scs t)
+                   (setf (tn-ref-load-tn op)
+                         (pack-load-tn load-scs op)))))))))
 
   (do ((scs scs (cdr scs))
        (op ops (tn-ref-across op)))
@@ -1386,7 +1452,8 @@
 (declaim (inline %call-with-target-tns))
 (defun %call-with-target-tns (tn callee
                               &key (limit 10) (reads t) (writes t))
-  (declare (type tn tn) (type function callee) (type index limit))
+  (declare (type tn tn) (type function callee) (type index limit)
+           (dynamic-extent callee))
   (flet ((frob-slot (slot-function)
            (declare (type function slot-function))
            (let ((count limit)
@@ -1413,11 +1480,10 @@
                           &rest keys &key limit reads writes)
                          &body body)
   (declare (ignore limit reads writes))
-  (let ((callback (gensym "CALLBACK")))
-    `(flet ((,callback (,target-variable)
-              ,@body))
-       (declare (dynamic-extent #',callback))
-       (%call-with-target-tns ,source-tn #',callback ,@keys))))
+  `(%call-with-target-tns ,source-tn
+                          (lambda (,target-variable)
+                            ,@body)
+                          ,@keys))
 
 (defun find-ok-target-offset (tn sc)
   (declare (type tn tn) (type storage-class sc))
@@ -1450,6 +1516,9 @@
                      (return-from select-location start-offset))))
              (try (locations)
                (do-sc-locations (location locations nil element-size)
+                 (attempt-location location)))
+             (try-backward (locations)
+               (do-sc-locations-back (location locations)
                  (attempt-location location))))
       (if (eq (sb-kind sb) :unbounded)
           (let ((size (finite-sb-current-size sb)))
@@ -1459,13 +1528,24 @@
           (let* ((locations (sc-locations sc))
                  (reserved (sc-reserve-locations sc))
                  (wired (logandc2 (finite-sb-wired-map sb) reserved)))
-            ;; Try non wired locatiions first
-            (try (logandc2 locations wired))
-            ;; Then the wired locations that are present in this SC.
-            (try (logand locations wired))
-            ;; And only then when requested try the reserved locations.
-            (when use-reserved-locs
-              (try reserved)))))))
+            (cond #+sb-simd-pack-512
+                  ((sc-is tn sb-vm::int-avx512-reg sb-vm::double-avx512-reg sb-vm::single-avx512-reg)
+                   ;; ZMM registers are registers from 0 to 31,
+                   ;; XMM/YMM are from 0 to 15, if ZMMs are packed
+                   ;; first into 0-15, then XMM/YMM won't have
+                   ;; anywhere to go, pack ZMMs from 31 and down.
+                   (try-backward (logandc2 locations wired))
+                   (try-backward (logand locations wired))
+                   (when use-reserved-locs
+                     (try-backward reserved)))
+                  (t
+                   ;; Try non wired locatiions first
+                   (try (logandc2 locations wired))
+                   ;; Then the wired locations that are present in this SC.
+                     (try (logand locations wired))
+                     ;; And only then when requested try the reserved locations.
+                     (when use-reserved-locs
+                       (try reserved)))))))))
 
 ;;; If a save TN, return the saved TN, otherwise return TN. This is
 ;;; useful for getting the conflicts of a TN that might be a save TN.
@@ -1761,10 +1841,7 @@
   (declare (type component component)
            (type ir2-component 2comp))
   ;; Pack wired TNs first.
-  (do ((tn (ir2-component-wired-tns 2comp) (tn-next tn)))
-      ((null tn))
-    (unless (eq (tn-kind tn) :arg-pass)
-      (pack-wired-tn tn)))
+  (pack-wired-tns 2comp)
 
   ;; Then, pack restricted TNs, ones that are live over the whole
   ;; component first (they cause no fragmentation).  Sort by TN cost

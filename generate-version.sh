@@ -18,6 +18,18 @@ then
     exit 0
 elif [ -z "$AVAILABLE" ]
 then
+    if grep -q "sbcl-" .git-archive-version > /dev/null 2>&1
+    then
+        cat >version.lisp-expr <<EOF
+;;; This file is auto-generated using generate-version.sh. Every time
+;;; you re-run make.sh, this file will be overwritten if you are
+;;; working from a Git checkout.
+EOF
+        VERSION=`cat .git-archive-version | sed -e 's/sbcl[_-]//' | sed -e 's/_/\./g'`
+        printf "\"%s\"\n" $VERSION >> version.lisp-expr
+        exit 0
+    fi
+    
     echo "Can't 'git describe' SBCL source and version.lisp-expr is missing." >&2
     echo "To fix this, either install git or create a fake version.lisp-expr file." >&2
     echo "You can create a fake version.lisp-expr file like this:" >&2
@@ -26,13 +38,7 @@ then
 fi
 # Build it.
 version_head=`git rev-parse HEAD`
-if grep -q "ref: refs/heads/.*" .git/HEAD > /dev/null 2>&1
-then
-    version_branchname=`cut -d / -f 3- < .git/HEAD`
-else
-    # Detached head.
-    version_branchname="HEAD"
-fi
+version_branchname=`git symbolic-ref --short -q HEAD || echo HEAD`
 if [ -z "$SBCL_BUILDING_RELEASE_FROM" ]
 then
     version_root=`git merge-base HEAD origin/master`
@@ -64,6 +70,12 @@ cat >version.lisp-expr <<EOF
 ;;; you re-run make.sh, this file will be overwritten if you are
 ;;; working from a Git checkout.
 EOF
+if [ "0" = "$version_n_root" ]
+then
+    version_n_root_pretty=""
+else
+    version_n_root_pretty=".$version_n_root"
+fi
 if [ "$version_base" = "$version_head" ]
 then
     if [ "0" = "$version_n_root" ]
@@ -78,8 +90,8 @@ then
 else
     echo "base=$version_base"
     echo "head=$version_head"
-    printf "\"%s.%s.%s.%s%s%s\"\n" \
-        $version_release $version_n_root \
-        $version_branchname $version_n_branch \
-        $version_hash $version_dirty >>version.lisp-expr
+    printf "\"%s%s.%s.%s%s%s\"\n" \
+           $version_release "$version_n_root_pretty" \
+           $version_branchname $version_n_branch \
+           $version_hash $version_dirty >>version.lisp-expr
 fi

@@ -42,34 +42,30 @@
     ;; defined.
     (setf (info :type :kind name) :forthcoming-defclass-type)))
 
-(symbol-macrolet
-    ((reader-function-type (specifier-type '(function (t) t)))
-     (writer-function-type (specifier-type '(function (t t) t))))
-  (flet ((proclaim-ftype-for-name (kind name type)
-           (ecase kind
-             (condition
-              (proclaim `(ftype ,(type-specifier type) ,name)))
-             (class
-              (when (eq (info :function :where-from name) :assumed)
-                (sb-c:proclaim-ftype name type nil :defined))))))
+(defun proclaim-ftype-for-name (kind name type)
+  (ecase kind
+    (condition
+     (proclaim `(ftype ,(type-specifier type) ,name)))
+    (class
+     (when (eq (info :function :where-from name) :assumed)
+       (sb-c:proclaim-ftype name type nil :defined)))))
 
-    (defun preinform-compiler-about-accessors (kind readers writers)
-      (flet ((inform (names type)
-               (mapc (lambda (name) (proclaim-ftype-for-name kind name type))
-                     names)))
-        (inform readers reader-function-type)
-        (inform writers writer-function-type)))
+(defun preinform-compiler-about-accessors (kind readers writers)
+  (dolist (reader readers)
+    (proclaim-ftype-for-name kind reader (specifier-type '(function (t) t))))
+  (dolist (writer writers)
+    (proclaim-ftype-for-name kind writer (specifier-type '(function (t t) t)))))
 
-    (defun preinform-compiler-about-slot-functions (kind slots)
-      (flet ((inform (slots key type)
-               (mapc (lambda (slot)
-                       (let ((name (funcall key slot)))
-                         (proclaim-ftype-for-name kind name type)))
-                     slots)))
-        (inform slots #'sb-pcl::slot-reader-name reader-function-type)
-        (inform slots #'sb-pcl::slot-boundp-name reader-function-type)
-        (inform slots #'sb-pcl::slot-makunbound-name reader-function-type)
-        (inform slots #'sb-pcl::slot-writer-name writer-function-type)))))
+(defun preinform-compiler-about-slot-functions (kind slots)
+  (dolist (slot slots)
+    (macrolet ((frob (accessor type)
+                 `(proclaim-ftype-for-name kind
+                                           (,accessor slot)
+                                           (specifier-type ',type))))
+      (frob sb-pcl::slot-reader-name (function (t) t))
+      (frob sb-pcl::slot-boundp-name (function (t) t))
+      (frob sb-pcl::slot-makunbound-name (function (t) t))
+      (frob sb-pcl::slot-writer-name (function (t t) t)))))
 
 (defun %%compiler-defclass (name readers writers slots)
   ;; ANSI says (Macro DEFCLASS, section 7.7) that DEFCLASS, if it
@@ -93,10 +89,12 @@
 ;;;; DEFCLASS macro and close personal friends
 
 ;;; state for the current DEFCLASS expansion
-(defvar *initfunctions-for-this-defclass*)
-(defvar *readers-for-this-defclass*)
-(defvar *writers-for-this-defclass*)
-(defvar *slot-names-for-this-defclass*)
+;;; These macros are unhygienic but there are no references outside of this file,
+;;; so it's fine. They behave just like the specials they formerly were.
+(define-symbol-macro *initfunctions-for-this-defclass* (svref expansion-state 0))
+(define-symbol-macro *readers-for-this-defclass* (svref expansion-state 1))
+(define-symbol-macro *writers-for-this-defclass* (svref expansion-state 2))
+(define-symbol-macro *slot-names-for-this-defclass* (svref expansion-state 3))
 
 ;; forward declarations so the host doesn't warn these to be undefined functions.
 (declaim (ftype (function (t t) (values t t &optional)) *subtypep))
@@ -114,19 +112,17 @@
 ;;; installed by the file std-class.lisp
 (sb-xc:defmacro defclass (&environment env name direct-superclasses direct-slots &rest options)
   (check-class-name name nil)
-  (let (*initfunctions-for-this-defclass*
-        *readers-for-this-defclass* ;Truly a crock, but we got
-        *writers-for-this-defclass* ;to have it to live nicely.
-        *slot-names-for-this-defclass*)
+  (let ((expansion-state (make-array 4 :initial-element nil)))
     ;; FIXME: It would be nice to collect all errors from the
     ;; expansion of a defclass and signal them in a single go.
     (multiple-value-bind (metaclass canonical-options)
-        (canonize-defclass-options name options)
+        (canonize-defclass-options expansion-state name options)
       ;; Check deprecation status of direct superclasses and
       ;; metaclass.
       (mapc #'sb-int:check-deprecated-type direct-superclasses)
       (sb-int:check-deprecated-type metaclass)
-      (let ((canonical-slots (canonize-defclass-slots name metaclass direct-slots env))
+      (let ((canonical-slots
+             (canonize-defclass-slots expansion-state name metaclass direct-slots env))
             ;; DEFSTRUCT-P should be true if the class is defined
             ;; with a metaclass STRUCTURE-CLASS, so that a DEFSTRUCT
             ;; is compiled for the class.
@@ -196,7 +192,8 @@
                     ',*slot-names-for-this-defclass*))
                  ,defclass-form)))))))
 
-(defun canonize-defclass-options (class-name options)
+(defun canonize-defclass-options (expansion-state class-name options)
+  (declare (type (simple-vector 4) expansion-state))
   (maplist (lambda (sublist)
              (let ((option-name (first (pop sublist))))
                (when (member option-name sublist :key #'first :test #'eq)
@@ -227,7 +224,7 @@
                                   DEFCLASS ~S.~:>"
                                  key class-name))
                (push key arg-names)
-               (push ``(,',key ,',val ,,(make-initfunction val)) initargs))
+               (push ``(,',key ,',val ,,(make-initfunction expansion-state val)) initargs))
              (setf default-initargs t)
              (push `(:direct-default-initargs (list ,@(nreverse initargs)))
                    canonized-options)))
@@ -241,7 +238,8 @@
         (push '(:direct-default-initargs nil) canonized-options))
       (values (or metaclass 'standard-class) (nreverse canonized-options))))
 
-(defun canonize-defclass-slot (class-name metaclass spec env)
+(defun canonize-defclass-slot (expansion-state class-name metaclass spec env)
+  (declare (type (simple-vector 4) expansion-state))
   (let ((location (sb-c::make-definition-source-location))
         (spec (sb-int:ensure-list spec)))
     (when (and (cdr spec) (null (cddr spec)))
@@ -258,7 +256,7 @@
            (unsupplied (list nil))
            (type t)
            (initform unsupplied))
-      (check-slot-name-for-defclass name class-name env)
+      (check-slot-name-for-defclass expansion-state name class-name env)
       (push name *slot-names-for-this-defclass*)
       (flet ((note-reader (x)
                (unless (symbolp x)
@@ -295,6 +293,11 @@
                                 ~S in DEFCLASS ~S."
                                key name class-name))
              (push val (getf others key)))
+            ;; While any option can be passed to slot definitions, MOP
+            ;; says :INITARGs are passed as a list to :INITARGS for
+            ;; slot-definitions, so this will be just shadowed.
+            (:initargs
+             (warn "~s can't be used as a slot option" key))
             (otherwise
              ;; For non-standard options multiple entries go in a list
              (push val (getf others key))))))
@@ -307,16 +310,16 @@
                      :initargs ',initargs  'source ,location ',others)))
         (if (eq initform unsupplied)
             `(list* ,@canon)
-            `(list* :initfunction ,(make-initfunction initform type spec)
+            `(list* :initfunction ,(make-initfunction expansion-state initform type spec)
                     ,@canon))))))
 
-(defun canonize-defclass-slots (class-name metaclass slots env)
+(defun canonize-defclass-slots (expansion-state class-name metaclass slots env)
   (map 'list (lambda (spec)
                (with-current-source-form (spec)
-                 (canonize-defclass-slot class-name metaclass spec env)))
+                 (canonize-defclass-slot expansion-state class-name metaclass spec env)))
        slots))
 
-(defun check-slot-name-for-defclass (name class-name env)
+(defun check-slot-name-for-defclass (expansion-state name class-name env)
   (flet ((slot-name-illegal (reason)
            (%program-error "~@<In DEFCLASS ~S, the slot name ~S is ~
                             ~A.~@:>"
@@ -331,8 +334,8 @@
            (%program-error "Multiple slots named ~S in DEFCLASS ~S."
                            name class-name)))))
 
-(defun make-initfunction (initform &optional (type t)
-                                             source-form)
+(defun make-initfunction (expansion-state initform &optional (type t) source-form)
+  (declare (type (simple-vector 4) expansion-state))
   (cond ((and (or (eq initform t)
                   (equal initform ''t))
               (eq type t))

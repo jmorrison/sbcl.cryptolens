@@ -22,21 +22,20 @@
 (define-alien-type char (integer 8))
 (define-alien-type short (integer 16))
 (define-alien-type int (integer 32))
-#-(and win32 x86-64)
-(define-alien-type long (integer #.sb-vm:n-machine-word-bits))
-#+(and win32 x86-64)
-(define-alien-type long (integer 32))
+
+(define-alien-type long (integer #+win32 32
+                                 #-win32 #.sb-vm:n-machine-word-bits))
 
 (define-alien-type long-long (integer 64))
 
 (define-alien-type unsigned-char (unsigned 8))
 (define-alien-type unsigned-short (unsigned 16))
 (define-alien-type unsigned-int (unsigned 32))
-#-(and win32 x86-64)
-(define-alien-type unsigned-long (unsigned #.sb-vm:n-machine-word-bits))
-#+(and win32 x86-64)
-(define-alien-type unsigned-long (unsigned 32))
+(define-alien-type unsigned-long (unsigned #+win32 32
+                                           #-win32 #.sb-vm:n-machine-word-bits))
 (define-alien-type unsigned-long-long (unsigned 64))
+(define-alien-type word (unsigned #.sb-vm:n-machine-word-bits))
+(define-alien-type signed-word (signed #.sb-vm:n-machine-word-bits))
 
 (define-alien-type float single-float)
 (define-alien-type double double-float)
@@ -53,6 +52,7 @@
       (setf *default-c-string-external-format*
             (sb-impl::default-external-format))))
 
+(with-alien ((strlen (function size-t system-area-pointer) :extern))
 (defun %naturalize-c-string (sap)
   (declare (type system-area-pointer sap))
   ;; It can be assumed that any modern implementation of strlen() reads 4, 8, 16,
@@ -64,10 +64,20 @@
   ;; Below that, it's about the same to do a foreign call versus staying in lisp.
   ;; The limiting case of a 0 length string would be faster without the foreign call,
   ;; but pre-checking would slow down every other case.
-  (let* ((length (alien-funcall
-                 (extern-alien "strlen" (function size-t system-area-pointer))
-                 sap))
-         (result (make-string length :element-type 'base-char)))
-    ;; COPY-UB8 pins the lisp string, no need to do it here
-    (sb-kernel:copy-ub8-from-system-area sap 0 result 0 length)
-    result))
+  (let ((length (alien-funcall strlen sap)))
+    (if (= length 0)
+        "" ; #\nul is not standard-char, but all cross-compiled strings are base-string
+        (let ((result (make-string length :element-type 'base-char)))
+          ;; COPY-UB8 pins the lisp string, no need to do it here
+          (sb-kernel:copy-ub8-from-system-area sap 0 result 0 length)
+          result))))
+
+(defun %naturalize-base-string/word (word)
+  (declare (type sb-vm:word word))
+  (let ((length (alien-funcall strlen (int-sap word))))
+    (if (= length 0)
+        "" ; #\nul is not standard-char, but all cross-compiled strings are base-string
+        (let ((result (make-string length :element-type 'base-char)))
+          (with-pinned-objects (result)
+            (sb-impl::memcpy (vector-sap result) (int-sap word) length))
+          result)))))

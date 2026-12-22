@@ -60,14 +60,11 @@
   #+sb-thread
   (:temporary (:sc descriptor-reg) tls)
   (:results (result :scs (descriptor-reg any-reg)))
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 15
     ;; This code has to pathological cases: NO-TLS-VALUE-MARKER
     ;; or UNBOUND-MARKER as NEW: in either case we would end up
     ;; doing possible damage with CMPXCHG -- so don't do that!
-    (let ((unbound (generate-error-code vop 'unbound-symbol-error symbol))
-          (check (gen-label)))
       (move eax old)
       #+sb-thread
       (progn
@@ -82,10 +79,10 @@
                              :disp (- (* symbol-value-slot n-word-bytes)
                                       other-pointer-lowtag))
             new :lock)
-      (emit-label check)
+      CHECK
       (move result eax)
       (inst cmp result unbound-marker-widetag)
-      (inst jmp :e unbound))))
+      (inst jmp :e (generate-error-code vop 'unbound-symbol-error symbol))))
 
 (define-vop (%set-symbol-global-value cell-set)
   (:variant symbol-value-slot other-pointer-lowtag))
@@ -96,7 +93,6 @@
   (:translate symbol-global-value))
 
 (define-vop (symbol-global-value)
-  (:policy :fast-safe)
   (:translate symbol-global-value)
   (:args (object :scs (descriptor-reg) :to (:result 1)))
   (:results (value :scs (descriptor-reg any-reg)))
@@ -115,40 +111,33 @@
            (value :scs (descriptor-reg any-reg)))
     (:temporary (:sc descriptor-reg) tls)
     (:generator 4
-      (let ((global-val (gen-label))
-            (done (gen-label)))
         (loadw tls symbol symbol-tls-index-slot other-pointer-lowtag)
         (with-tls-ea (EA :base tls :base-already-live-p t)
           (inst cmp EA no-tls-value-marker :maybe-fs)
           (inst jmp :z global-val)
           (inst mov EA value :maybe-fs))
         (inst jmp done)
-        (emit-label global-val)
+        GLOBAL-VAL
         (storew value symbol symbol-value-slot other-pointer-lowtag)
-        (emit-label done))))
+        DONE))
 
   ;; With Symbol-Value, we check that the value isn't the trap object.
   (define-vop (symbol-value)
     (:translate symbol-value)
-    (:policy :fast-safe)
     (:args (object :scs (descriptor-reg) :to (:result 1)))
     (:results (value :scs (descriptor-reg any-reg)))
     (:vop-var vop)
     (:save-p :compute-only)
     (:generator 9
-      (let* ((check-unbound-label (gen-label))
-             (err-lab (generate-error-code vop 'unbound-symbol-error object))
-             (ret-lab (gen-label)))
         (loadw value object symbol-tls-index-slot other-pointer-lowtag)
         (with-tls-ea (EA :base value :base-already-live-p t)
           (inst mov value EA :maybe-fs))
         (inst cmp value no-tls-value-marker)
         (inst jmp :ne check-unbound-label)
         (loadw value object symbol-value-slot other-pointer-lowtag)
-        (emit-label check-unbound-label)
+        CHECK-UNBOUND-LABEL
         (inst cmp value unbound-marker-widetag)
-        (inst jmp :e err-lab)
-        (emit-label ret-lab))))
+        (inst jmp :e (generate-error-code vop 'unbound-symbol-error object))))
 
   (define-vop (fast-symbol-value symbol-value)
     ;; KLUDGE: not really fast, in fact, because we're going to have to
@@ -159,14 +148,13 @@
     (:policy :fast)
     (:translate symbol-value)
     (:generator 8
-      (let ((ret-lab (gen-label)))
         (loadw value object symbol-tls-index-slot other-pointer-lowtag)
         (with-tls-ea (EA :base value :base-already-live-p t)
           (inst mov value EA :maybe-fs))
         (inst cmp value no-tls-value-marker)
-        (inst jmp :ne ret-lab)
+        (inst jmp :ne done)
         (loadw value object symbol-value-slot other-pointer-lowtag)
-        (emit-label ret-lab)))))
+        DONE)))
 
 #-sb-thread
 (progn
@@ -179,25 +167,22 @@
 #+sb-thread
 (define-vop (boundp)
   (:translate boundp)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg)))
   (:conditional :ne)
   (:temporary (:sc descriptor-reg #+nil(:from (:argument 0))) value)
   (:generator 9
-    (let ((check-unbound-label (gen-label)))
       (loadw value object symbol-tls-index-slot other-pointer-lowtag)
       (with-tls-ea (EA :base value :base-already-live-p t)
         (inst mov value EA :maybe-fs))
       (inst cmp value no-tls-value-marker)
       (inst jmp :ne check-unbound-label)
       (loadw value object symbol-value-slot other-pointer-lowtag)
-      (emit-label check-unbound-label)
-      (inst cmp value unbound-marker-widetag))))
+      CHECK-UNBOUND-LABEL
+      (inst cmp value unbound-marker-widetag)))
 
 #-sb-thread
 (define-vop (boundp)
   (:translate boundp)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg)))
   (:conditional :ne)
   (:generator 9
@@ -206,7 +191,6 @@
           unbound-marker-widetag)))
 
 (define-vop (symbol-hash)
-  (:policy :fast-safe)
   (:translate symbol-hash)
   (:args (symbol :scs (descriptor-reg)))
   (:results (res :scs (unsigned-reg)))
@@ -227,7 +211,6 @@
 
 (define-vop (safe-fdefn-fun)
   (:translate safe-fdefn-fun)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg) :to (:result 1)))
   (:results (value :scs (descriptor-reg any-reg)))
   (:vop-var vop)
@@ -239,7 +222,6 @@
       (inst jmp :e err-lab))))
 
 (define-vop (set-fdefn-fun)
-  (:policy :fast-safe)
   (:args (function :scs (descriptor-reg))
          (fdefn :scs (descriptor-reg)))
   (:temporary (:sc unsigned-reg) raw)
@@ -254,7 +236,6 @@
     (storew raw fdefn fdefn-raw-addr-slot other-pointer-lowtag)))
 
 (define-vop (fdefn-makunbound)
-  (:policy :fast-safe)
   (:translate fdefn-makunbound)
   (:args (fdefn :scs (descriptor-reg)))
   (:generator 38
@@ -364,7 +345,7 @@
     (inst jmp :z skip)
     ;; Bind stack debug sentinels have the unbound marker in the symbol slot
     (inst cmp symbol unbound-marker-widetag)
-    (inst jmp :eq skip)
+    (inst jmp :e skip)
     (loadw value bsp binding-value-slot)
     #-sb-thread (storew value symbol symbol-value-slot other-pointer-lowtag)
     #+sb-thread (with-tls-ea (EA :base symbol :base-already-live-p t)
@@ -421,7 +402,6 @@
 ;;;; structure hackery
 
 (define-vop ()
-  (:policy :fast-safe)
   (:translate %instance-length)
   (:args (struct :scs (descriptor-reg)))
   (:results (res :scs (unsigned-reg)))
@@ -460,7 +440,6 @@
 
 (define-vop (code-header-set)
   (:translate code-header-set)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg))
          (value :scs (any-reg descriptor-reg)))
@@ -475,7 +454,7 @@
     (inst mov table (make-ea :dword :base table))
     (pseudo-atomic ()
       (let ((do-not-mark (gen-label)))
-        (inst cmp object static-space-end)
+        (inst cmp object (+ static-space-start static-space-size)) ; = static-space-end
         (inst jmp :b DO-NOT-MARK)
         ;; Compute card mark index and touch the mark byte
         (inst mov card object)
@@ -507,7 +486,6 @@
 
 (define-vop ()
   (:translate %raw-instance-ref/word)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg)) (index :scs (any-reg immediate)))
   (:arg-types * tagged-num)
   (:results (value :scs (unsigned-reg)))
@@ -517,7 +495,6 @@
 
 (define-vop ()
   (:translate %raw-instance-set/word)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg immediate))
          (value :scs (unsigned-reg)))
@@ -526,7 +503,6 @@
 
 (define-vop ()
   (:translate %raw-instance-ref/signed-word)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg)) (index :scs (any-reg immediate)))
   (:arg-types * tagged-num)
   (:results (value :scs (signed-reg)))
@@ -536,7 +512,6 @@
 
 (define-vop ()
   (:translate %raw-instance-set/signed-word)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg immediate))
          (value :scs (signed-reg)))
@@ -545,7 +520,6 @@
 
 (define-vop (raw-instance-atomic-incf/word)
   (:translate %raw-instance-atomic-incf/word)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg immediate))
          (diff :scs (unsigned-reg) :target result))
@@ -558,7 +532,6 @@
 
 (define-vop ()
   (:translate %raw-instance-ref/single)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg)) (index :scs (any-reg immediate)))
   (:arg-types * tagged-num)
   (:results (value :scs (single-reg)))
@@ -569,7 +542,6 @@
 
 (define-vop ()
   (:translate %raw-instance-set/single)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg immediate))
          (value :scs (single-reg)))
@@ -579,7 +551,6 @@
 
 (define-vop ()
   (:translate %raw-instance-ref/double)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg)) (index :scs (any-reg immediate)))
   (:arg-types * tagged-num)
   (:results (value :scs (double-reg)))
@@ -590,7 +561,6 @@
 
 (define-vop ()
   (:translate %raw-instance-set/double)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg immediate))
          (value :scs (double-reg)))
@@ -600,7 +570,6 @@
 
 (define-vop ()
   (:translate %raw-instance-ref/complex-single)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg immediate)))
   (:arg-types * positive-fixnum)
@@ -616,7 +585,6 @@
 
 (define-vop ()
   (:translate %raw-instance-set/complex-single)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg immediate))
          (value :scs (complex-single-reg)))
@@ -632,7 +600,6 @@
 
 (define-vop ()
   (:translate %raw-instance-ref/complex-double)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg immediate)))
   (:arg-types * positive-fixnum)
@@ -648,7 +615,6 @@
 
 (define-vop ()
   (:translate %raw-instance-set/complex-double)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg immediate))
          (value :scs (complex-double-reg)))
@@ -665,7 +631,6 @@
 ;;;;
 
 (defknown %cons-cas-pair (cons t t t t) (values t t))
-(defknown %vector-cas-pair (simple-vector index t t t t) (values t t))
 ;; %INSTANCE-CAS-PAIR only operates on tagged slots (for now)
 (defknown %instance-cas-pair (instance index t t t t) (values t t))
 
@@ -690,7 +655,6 @@
 (macrolet
     ((define-cmpxchg-vop (name memory-operand more-stuff &optional index-arg)
        `(define-vop (,name)
-          (:policy :fast-safe)
           ,@more-stuff
           (:args (data :scs (descriptor-reg) :to :eval)
                  ,@index-arg
@@ -700,6 +664,7 @@
                  (new-hi :scs (descriptor-reg any-reg) :target ecx))
           (:results (result-lo :scs (descriptor-reg any-reg))
                     (result-hi :scs (descriptor-reg any-reg)))
+          ;; FIXME: these operand lifetimes are wrong for INDEX-ARG = NIL
           (:temporary (:sc unsigned-reg :offset eax-offset
                        :from (:argument 2) :to (:result 0)) eax)
           (:temporary (:sc unsigned-reg :offset edx-offset

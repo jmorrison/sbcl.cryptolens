@@ -52,9 +52,9 @@
   (:method ((s sequence))
     (sequence:protocol-unimplemented 'sequence:length s))
   (:documentation
-   "Returns the length of SEQUENCE or signals a PROTOCOL-UNIMPLEMENTED
-   error if the sequence protocol is not implemented for the class of
-   SEQUENCE."))
+   "Returns the length of SEQUENCE or signals a
+   SEQUENCE:PROTOCOL-UNIMPLEMENTED error if the sequence protocol is
+   not implemented for the class of SEQUENCE."))
 
 (defgeneric sequence:elt (sequence index)
   (:method ((s list) index) (elt s index))
@@ -63,8 +63,8 @@
     (sequence:protocol-unimplemented 'sequence:elt s))
   (:documentation
    "Returns the element at position INDEX of SEQUENCE or signals a
-   PROTOCOL-UNIMPLEMENTED error if the sequence protocol is not
-   implemented for the class of SEQUENCE."))
+   SEQUENCE:PROTOCOL-UNIMPLEMENTED error if the sequence protocol is
+   not implemented for the class of SEQUENCE."))
 
 (defgeneric (setf sequence:elt) (new-value sequence index)
   (:argument-precedence-order sequence new-value index)
@@ -74,8 +74,8 @@
     (sequence:protocol-unimplemented '(setf sequence:elt) s))
   (:documentation
    "Replaces the element at position INDEX of SEQUENCE with NEW-VALUE
-   and returns NEW-VALUE or signals a PROTOCOL-UNIMPLEMENTED error if
-   the sequence protocol is not implemented for the class of
+   and returns NEW-VALUE or signals a SEQUENCE:PROTOCOL-UNIMPLEMENTED
+   error if the sequence protocol is not implemented for the class of
    SEQUENCE."))
 
 (defgeneric sequence:make-sequence-like
@@ -107,10 +107,9 @@
    "Returns a freshly allocated sequence of length LENGTH and of the
    same class as SEQUENCE. Elements of the new sequence are
    initialized to INITIAL-ELEMENT, if supplied, initialized to
-   INITIAL-CONTENTS if supplied, or identical to the elements of
-   SEQUENCE if neither is supplied. Signals a PROTOCOL-UNIMPLEMENTED
-   error if the sequence protocol is not implemented for the class of
-   SEQUENCE."))
+   INITIAL-CONTENTS if supplied, or undefined if neither is supplied.
+   Signals a SEQUENCE:PROTOCOL-UNIMPLEMENTED error if the sequence
+   protocol is not implemented for the class of SEQUENCE."))
 
 (defgeneric sequence:adjust-sequence
     (sequence length &key initial-element initial-contents)
@@ -144,13 +143,13 @@
     (declare (ignore args))
     (sequence:protocol-unimplemented 'sequence:adjust-sequence s))
   (:documentation
-   "Return destructively modified SEQUENCE or a freshly allocated
+   "Returns destructively modified SEQUENCE or a freshly allocated
    sequence of the same class as SEQUENCE of length LENGTH. Elements
    of the returned sequence are initialized to INITIAL-ELEMENT, if
    supplied, initialized to INITIAL-CONTENTS if supplied, or identical
    to the elements of SEQUENCE if neither is supplied. Signals a
-   PROTOCOL-UNIMPLEMENTED error if the sequence protocol is not
-   implemented for the class of SEQUENCE."))
+   SEQUENCE:PROTOCOL-UNIMPLEMENTED error if the sequence protocol is
+   not implemented for the class of SEQUENCE."))
 
 
 ;;;; iterator protocol
@@ -192,7 +191,15 @@
 
    If FROM-END is NIL, the constructed iterator visits the specified
    elements in the order in which they appear in SEQUENCE. Otherwise,
-   the elements are visited in the opposite order."))
+   the elements are visited in the opposite order.
+
+   The six functions (items 4-9 in the list) have the same contract as
+   the generic functions described in
+   SB-MANUAL:@EXSEQ-SIMPLE-ITERATOR-PROTOCOL. In fact, when there is
+   no specialized method for a particular SEQUENCE subclass,
+   SB-SEQUENCE:MAKE-SEQUENCE-ITERATOR calls
+   SB-SEQUENCE:MAKE-SIMPLE-SEQUENCE-ITERATOR and returns those six
+   generic functions."))
 
 ;;; magic termination value for list :from-end t
 (define-load-time-global *exhausted* (cons nil nil))
@@ -302,8 +309,7 @@
    3. from-end
 
    The returned iterator can be used with the generic iterator
-   functions ITERATOR-STEP, ITERATOR-ENDP, ITERATOR-ELEMENT, (SETF
-   ITERATOR-ELEMENT), ITERATOR-INDEX and ITERATOR-COPY."))
+   functions described in SB-MANUAL:@EXSEQ-SIMPLE-ITERATOR-PROTOCOL."))
 
 (defgeneric sequence:iterator-step (sequence iterator from-end)
   (:method ((s list) iterator from-end)
@@ -393,9 +399,9 @@
                 step endp element set-element index copy)
      (sequence &key from-end (start 0) end) &body body)
   "Executes BODY with the elements of VARS bound to the iteration
-  state returned by MAKE-SEQUENCE-ITERATOR for SEQUENCE and
+  state returned by SEQUENCE:MAKE-SEQUENCE-ITERATOR for SEQUENCE and
   ARGS. Elements of VARS may be NIL in which case the corresponding
-  value returned by MAKE-SEQUENCE-ITERATOR is ignored."
+  value returned by SEQUENCE:MAKE-SEQUENCE-ITERATOR is ignored."
   (declare (ignore iterator limit from-end-p
                    step endp element set-element index copy))
   (let* ((ignored '())
@@ -416,11 +422,11 @@
      &body body)
   "Executes BODY with the names STEP, ENDP, ELT, SETF, INDEX and COPY
 bound to local functions which execute the iteration state query and
-mutation functions returned by MAKE-SEQUENCE-ITERATOR for SEQUENCE and
-ARGS. When some names are not supplied or NIL is supplied for a given
-name, no local functions are established for those names. The
-functions established for STEP, ENDP, ELT, SETF, INDEX and COPY have
-dynamic extent."
+mutation functions returned by SEQUENCE:MAKE-SEQUENCE-ITERATOR for
+SEQUENCE and ARGS. When some names are not supplied or NIL is supplied
+for a given name, no local functions are established for those names.
+The functions established for STEP, ENDP, ELT, SETF, INDEX and COPY
+have dynamic extent."
   (declare (ignore from-end start end))
   (let ((nstate (gensym "STATE")) (nlimit (gensym "LIMIT"))
         (nfrom-end (gensym "FROM-END-")) (nstep (gensym "STEP"))
@@ -509,7 +515,6 @@ dynamic extent."
              (declare (dynamic-extent args)
                       (ignore args))
              (incf min-length)))
-      (declare (dynamic-extent #'counting-visit))
       (%map-for-effect #'counting-visit sequences))
     ;; Map local function over SEQUENCES that steps through the result
     ;; sequence and stores results of applying FUNCTION.
@@ -521,7 +526,6 @@ dynamic extent."
                (declare (dynamic-extent args))
                (funcall setelt (apply function args) result state)
                (setq state (funcall step result state from-end))))
-        (declare (dynamic-extent #'one-element))
         (%map-for-effect #'one-element sequences))
       result)))
 
@@ -975,7 +979,6 @@ dynamic extent."
                        (replace sequence sequence :start2 end :start1 (- end c)
                                 :end1 (- (length sequence) c))))
                  (sequence:adjust-sequence sequence (- (length sequence) c))))
-          (declare (dynamic-extent #'finish))
           (do ()
               ((funcall endp2 sequence state2 limit2 from-end2) (finish))
             (let ((e (funcall elt2 sequence state2)))
@@ -1015,7 +1018,6 @@ dynamic extent."
                        (replace sequence sequence :start2 end :start1 (- end c)
                                 :end1 (- (length sequence) c))))
                  (sequence:adjust-sequence sequence (- (length sequence) c))))
-          (declare (dynamic-extent #'finish))
           (do ()
               ((funcall endp2 sequence state2 limit2 from-end2) (finish))
             (let ((e (funcall elt2 sequence state2)))
@@ -1055,7 +1057,6 @@ dynamic extent."
                        (replace sequence sequence :start2 end :start1 (- end c)
                                 :end1 (- (length sequence) c))))
                  (sequence:adjust-sequence sequence (- (length sequence) c))))
-          (declare (dynamic-extent #'finish))
           (do ()
               ((funcall endp2 sequence state2 limit2 from-end2) (finish))
             (let ((e (funcall elt2 sequence state2)))
@@ -1125,7 +1126,6 @@ dynamic extent."
                        (replace sequence sequence :start2 end :start1 (- end c)
                                 :end1 (- (length sequence) c))))
                  (sequence:adjust-sequence sequence (- (length sequence) c))))
-          (declare (dynamic-extent #'finish))
           (do ((end (or end (length sequence)))
                (step 0 (1+ step)))
               ((funcall endp2 sequence state2 limit2 from-end2) (finish))
@@ -1243,9 +1243,6 @@ dynamic extent."
                      (if (funcall predicate key2 key1)
                          (prog1 elt2 (step2) (pop/key2))
                          (prog1 elt1 (step1) (pop/key1)))))
-            (declare (dynamic-extent #'pop/no-key1 #'pop/no-key2
-                                     #'pop/key1 #'pop/key2
-                                     #'pop-one/no-key #'pop-one/key))
             ;; Populate ENDP{1,2}, ELT{1,2} and maybe KEY{1,2}.
             (cond (key-function (pop/key1) (pop/key2))
                   (t (pop/no-key1) (pop/no-key2)))

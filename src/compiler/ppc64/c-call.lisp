@@ -25,7 +25,7 @@
 ;;;; "The stack pointer (stored in r1) shall maintain quadword alignment."
 ;;;; (quadword = 16 bytes)
 (defconstant +stack-alignment-mask+ 15)
-(defconstant +stack-frame-size+ #+little-endian 12 #+big-endian 14)
+(defconstant +stack-frame-size+ #-ppc64-elfv1 12 #+ppc64-elfv1 14)
 
 (defstruct arg-state
   (gpr-args 0)
@@ -139,7 +139,7 @@
         (arg-tns (invoke-alien-type-method :arg-tn arg-type arg-state)))
       (values (make-wired-tn* 'positive-fixnum any-reg-sc-number nsp-offset)
               (let ((size (arg-state-stack-frame-size arg-state)))
-                (cond #+little-endian
+                (cond #-ppc64-elfv1
                       ((= size +stack-frame-size+)
                        ;; no stack args
                        0)
@@ -155,7 +155,6 @@
 
 (define-vop (foreign-symbol-sap)
   (:translate foreign-symbol-sap)
-  (:policy :fast-safe)
   (:args)
   (:arg-types (:constant simple-string))
   (:info foreign-symbol)
@@ -166,7 +165,6 @@
 
 (define-vop (foreign-symbol-dataref-sap)
   (:translate foreign-symbol-dataref-sap)
-  (:policy :fast-safe)
   (:args)
   (:arg-types (:constant simple-string))
   (:info foreign-symbol)
@@ -192,8 +190,9 @@
       (when cur-nfp
         (store-stack-tn nfp-save cur-nfp))
       (inst lr temp (make-fixup "call_into_c" :foreign))
-      (inst mtctr temp)
       (move cfunc function)
+      (emit-alignment 3 :long-nop)
+      (inst mtctr temp)
       (inst bctrl)
       (when cur-nfp
         (load-stack-tn cur-nfp nfp-save)))))
@@ -220,7 +219,6 @@
 
 (define-vop (dealloc-number-stack-space)
   (:info amount)
-  (:policy :fast-safe)
   (:generator 0
     (let ((delta (logandc2 (+ (* amount n-word-bytes)
                               number-stack-displacement +stack-alignment-mask+)
@@ -256,13 +254,11 @@
   ;;; callback wrapper.
   (defun alien-callback-assembler-wrapper (index result-type argument-types)
     (flet ((make-gpr (n)
-             (make-random-tn :kind :normal :sc (sc-or-lose 'any-reg) :offset n))
+             (make-random-tn (sc-or-lose 'any-reg) n))
            (make-fpr (n)
-             (make-random-tn :kind :normal :sc (sc-or-lose
-                                                'double-reg) :offset
-                                                n)))
+             (make-random-tn (sc-or-lose 'double-reg) n)))
       (let* ((segment (make-segment))
-             #+big-endian
+             #+ppc64-elfv1
              (function-descriptor-size 24))
         (assemble (segment 'nil)
           ;; Copy args from registers or stack to new position
@@ -388,7 +384,7 @@
                               (bug "Unknown alien floating point type: ~S" type))))))
               ;; Leave a gap for a PPC64ELF ABIv1 function descriptor,
               ;; to be filled in later relative to the SAP.
-              #+big-endian
+              #+ppc64-elfv1
               (dotimes (k (/ function-descriptor-size 4)) ; nop is 4 bytes
                 (inst nop))
               (mapc #'save-arg
@@ -397,17 +393,13 @@
                               (ceiling (alien-type-bits arg) n-word-bits))
                             argument-types))
 
-              ;; Arranged the args, allocated the return area.  Now
-              ;; actuall call funcall3:  funcall3 (call-alien-function,
-              ;; index, args, return-area)
+              ;; Arranged the args, allocated the return area.
 
-              (destructuring-bind (arg1 arg2 arg3 arg4)
-                  (mapcar #'make-gpr '(3 4 5 6))
-                (load-address-into arg1 (static-fdefn-fun-addr 'enter-alien-callback))
-                (loadw arg1 arg1)
-                (inst li arg2 (fixnumize index))
-                (inst addi arg3 stack-pointer (- arg-store-pos))
-                (inst addi arg4 stack-pointer (- return-area-pos)))
+              (destructuring-bind (arg1 arg2 arg3)
+                  (mapcar #'make-gpr '(3 4 5))
+                (inst li arg1 (fixnumize index))
+                (inst addi arg2 stack-pointer (- arg-store-pos))
+                (inst addi arg3 stack-pointer (- return-area-pos)))
 
               ;; Setup everything.  Now save sp, setup the frame.
               (inst mflr r0)
@@ -416,15 +408,11 @@
               (inst stdu stack-pointer stack-pointer (- frame-size))
 
               ;; And make the call.
-              #+little-endian
-              (load-address-into
-               r0
-               (foreign-symbol-address "callback_wrapper_trampoline"))
-              #+big-endian
+              #-ppc64-elfv1
+              (load-address-into r0 (callback_wrapper_trampoline))
+              #+ppc64-elfv1
               (destructuring-bind (r2 r12) (mapcar #'make-gpr '(2 12))
-                (load-address-into
-                 r12
-                 (foreign-symbol-address "callback_wrapper_trampoline"))
+                (load-address-into r12 (callback_wrapper_trampoline))
                 (inst ld r0 r12 0)
                 (inst ld r2 r12 8))
               (inst mtlr r0)
@@ -470,7 +458,7 @@
           ;; instruction of the wrapper.  This assembler wrapper only
           ;; cares about the address, so leave the other descriptor
           ;; fields filled with no-op instructions.
-          #+big-endian
+          #+ppc64-elfv1
           (setf (sap-ref-64 sap 0) (+ (sap-int sap) function-descriptor-size))
           (alien-funcall
            (extern-alien "ppc_flush_icache"
@@ -486,7 +474,6 @@
 
 (define-vop (sign-extend)
   (:translate sign-extend)
-  (:policy :fast-safe)
   (:args (val :scs (signed-reg)))
   (:arg-types signed-num (:constant fixnum))
   (:info size)
@@ -494,3 +481,11 @@
   (:result-types fixnum)
   (:generator 1
     (inst* (ecase size (8 'extsb) (16 'extsh) (32 'extsw)) res val)))
+
+#-sb-xc-host
+(defun sign-extend (x size)
+  (declare (type (signed-byte 64) x))
+  (ecase size
+    (8 (sign-extend x size))
+    (16 (sign-extend x size))
+    (32 (sign-extend x size))))

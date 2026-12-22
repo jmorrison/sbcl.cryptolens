@@ -15,7 +15,7 @@
 ;;;
 ;;; -- documentation
 ;;;
-;;; -- MV-BIND, :ASSIGNMENT
+;;; -- MV-BIND
 ;;;
 ;;; Note: The functions in this file that accept constraint sets are
 ;;; actually receiving the constraint sets associated with nodes,
@@ -53,11 +53,17 @@
 (declaim (type (and (vector t) (not simple-array)) *constraint-universe*))
 (defvar *constraint-universe*)
 (defvar *blocks-to-terminate*)
+(defvar *sets-to-delete*)
+(defvar *constraint-blocks-pending*)
 
 (defstruct (vector-length-constraint
-            (:constructor make-vector-length-constraint (var))
+            (:constructor %make-vector-length-constraint (var))
             (:copier nil))
   (var nil :type lambda-var :read-only t))
+
+#+sb-devel
+(defprinter (vector-length-constraint)
+            (var :prin1 (lambda-var-%source-name var)))
 
 (deftype constraint-y () '(or ctype lvar lambda-var constant
                            vector-length-constraint))
@@ -105,6 +111,8 @@
 ;;; A bound is open if it is a list containing a number, just like
 ;;; Lisp says. NIL means unbounded.
 (defstruct (interval (:constructor %make-interval (low high))
+                     #+sb-devel
+                     (:constructor default-make-interval)
                      (:copier nil))
   low high)
 (declaim (freeze-type interval))
@@ -126,7 +134,7 @@
 ;;; for constraint propagation, or if bit-vectors on some XC host
 ;;; really lose compared to SSETs, here's the conset API as a wrapper
 ;;; around SSETs:
-#+nil
+#-bitmapped-conset
 (progn
   (deftype conset () 'sset)
   (declaim (ftype (sfunction (conset) boolean) conset-empty))
@@ -140,20 +148,19 @@
   (defun make-conset () (make-sset))
   (defmacro do-conset-elements ((constraint conset &optional result) &body body)
     `(do-sset-elements (,constraint ,conset ,result) ,@body))
-  (defmacro do-conset-intersection
-      ((constraint conset1 conset2 &optional result) &body body)
-    `(do-conset-elements (,constraint ,conset1 ,result)
-       (when (conset-member ,constraint ,conset2)
-         ,@body)))
   (defun conset-empty (conset) (sset-empty conset))
   (defun copy-conset (conset) (copy-sset conset))
   (defun conset-member (constraint conset) (sset-member constraint conset))
   (defun conset-adjoin (constraint conset) (sset-adjoin constraint conset))
+  (defun conset-delete (constraint conset) (sset-delete constraint conset))
   (defun conset= (conset1 conset2) (sset= conset1 conset2))
-  ;; Note: CP doesn't ever care whether union, intersection, and
-  ;; difference change the first set.  (This is an important degree of
-  ;; freedom, since some ways of implementing sets lose a great deal
-  ;; when these operations are required to track changes.)
+  ;; Note: CP doesn't need the boolean result from {union, intersection, difference}
+  ;; indicating whether CONSET1 actually changed due to the operation.
+  ;; Hence we return 0 values to explicitly discard the result of the SSET call.
+  ;; The #+bitmapped-conset approach doesn't even try to compute a similar result.
+  ;; (This is an important degree of freedom, since some ways of implementing sets
+  ;; suffer in performance when algebraic operations are required to compute
+  ;; a truth value based on whether the operation had an effect.)
   (defun conset-union (conset1 conset2)
     (sset-union conset1 conset2) (values))
   (defun conset-intersection (conset1 conset2)
@@ -161,6 +168,7 @@
   (defun conset-difference (conset1 conset2)
     (sset-difference conset1 conset2) (values)))
 
+#+bitmapped-conset
 (locally
     ;; This is performance critical for the compiler, and benefits
     ;; from the following declarations.  Probably you'll want to
@@ -172,10 +180,7 @@
   (defstruct (conset
               (:constructor make-conset ())
               (:copier %copy-conset))
-    (vector (make-array
-             (power-of-two-ceiling (length *constraint-universe*))
-             :element-type 'bit :initial-element 0)
-            :type simple-bit-vector)
+    (vector #* :type simple-bit-vector)
     ;; Bit-vectors win over lightweight hashes for copy, union,
     ;; intersection, difference, but lose for iteration if you iterate
     ;; over the whole vector.  Tracking extrema helps a bit.
@@ -201,12 +206,9 @@
     (declare (type index new-size))
     (setf (conset-vector conset)
           (replace (the simple-bit-vector
-                      (make-array
-                       (power-of-two-ceiling new-size)
-                      :element-type 'bit
-                      :initial-element 0))
-                   (the simple-bit-vector
-                     (conset-vector conset)))))
+                      (make-array (align-up new-size (* 2 sb-vm:n-word-bits))
+                                  :element-type 'bit :initial-element 0))
+                   (conset-vector conset))))
 
   (declaim (inline conset-grow))
   (defun conset-grow (conset new-size)
@@ -226,9 +228,14 @@
     (let ((number (%constraint-number constraint)))
       (conset-grow conset (1+ number))
       (setf (sbit (conset-vector conset) number) 1)
-      (setf (conset-min conset) (min number (conset-min conset)))
-      (when (>= number (conset-max conset))
-        (setf (conset-max conset) (1+ number))))
+      (cond
+        ((eql (conset-min conset) (conset-max conset)) ; it must be empty if so
+         (setf (conset-min conset) number
+               (conset-max conset) (1+ number)))
+        (t
+         (setf (conset-min conset) (min number (conset-min conset)))
+         (when (>= number (conset-max conset))
+           (setf (conset-max conset) (1+ number))))))
     conset)
 
   (defun conset-delete (constraint conset)
@@ -272,12 +279,17 @@
                 ;; Update the extrema.
                 ,(ecase name
                    ((conset-union)
-                    `(setf (conset-min conset-1)
-                           (min (conset-min conset-1)
-                                (conset-min conset-2))
-                           (conset-max conset-1)
-                           (max (conset-max conset-1)
-                                (conset-max conset-2))))
+                    `(let ((empty1 (= (conset-min conset-1) (conset-max conset-1)))
+                           (empty2 (= (conset-min conset-2) (conset-max conset-2))))
+                       (cond (empty2) ; conset-2 is empty. Leave conset-1 bounds unchanged
+                             (empty1  ; conset-1 is empty, inherit conset-2 bounds
+                              (setf (conset-min conset-1) (conset-min conset-2)
+                                    (conset-max conset-1) (conset-max conset-2)))
+                             (t ; Both nonempty
+                              (setf (conset-min conset-1)
+                                    (min (conset-min conset-1) (conset-min conset-2))
+                                    (conset-max conset-1)
+                                    (max (conset-max conset-1) (conset-max conset-2)))))))
                    ((conset-intersection)
                     `(let ((start (max (conset-min conset-1)
                                        (conset-min conset-2)))
@@ -320,19 +332,36 @@
     (defconsetop conset-intersection bit-and)
     (defconsetop conset-difference bit-andc2)))
 
+;;; [the remark about types not being hash-consed is actually obsolete]
 ;;; Constraints are hash-consed. Unfortunately, types aren't, so we have
 ;;; to over-approximate and then linear search through the potential hits.
 ;;; LVARs can only be found in EQL (not-p = NIL) constraints, while constant
 ;;; and lambda-vars can only be found in EQL constraints.
+;;;
+;;; *Not* checking the type of Y on entry to FIND-CONSTRAINT is a performance improvement.
+;;; On one hand, this is no different from EXPLICIT-CHECK in a defknown of a function that
+;;; dispatches internally, but on the other it would be nicer if the compiler could figure
+;;; out that it's doing a ton of duplicated work in first asserting Y's type and then doing
+;;; an ETYPECASE on it which covers everything (and omits VECTOR-LENGTH-CONSTRAINT).
+;;; So it will correctly fail on bad inputs. But also, the asm code for the check for the
+;;; type CONSTRAINT-Y is particularly lousy for some reason, namely:
+;;;   (disassemble '(lambda (y) (the constraint-y y))) => about 25 instructions (100 bytes)
+;;; versus the types individually:
+;;;   (disassemble '(lambda (y) (the ctype y))) => hierarchical test, about 5 instructions
+;;;   (disassemble '(lambda (y) (the lvar y))) => layout EQ test, about 5 instructions
+;;;   (disassemble '(lambda (y) (the (or constant lambda-var) y))) => similarly quick
+;;;
+;;; Unfortunately, given the complete set of types to check for CONSTRAINT-Y, the compiler
+;;; chooses to use an MPH-based lookup which only makes sense in theory - in practice it's
+;;; both redundant and worse. This function's asm code got 15% smaller by omitting the decl.
 (defun find-constraint (kind x y not-p)
-  (declare (type lambda-var x) (type constraint-y y) (type boolean not-p))
+  (declare (type lambda-var x) #|(type constraint-y y)|# (type boolean not-p))
   (etypecase y
     (ctype
        (awhen (lambda-var-ctype-constraints x)
-         (dolist (con (gethash (sb-kernel::type-class y) it) nil)
+         (dolist (con (gethash y it) nil)
            (when (and (eq (constraint-kind con) kind)
-                      (eq (constraint-not-p con) not-p)
-                      (type= (constraint-y con) y))
+                      (eq (constraint-not-p con) not-p))
              (return-from find-constraint con)))
          nil))
     (lvar
@@ -373,7 +402,7 @@
       (ctype
        (let ((index (ensure-hash (lambda-var-ctype-constraints x)))
              (vec   (ensure-vec  (lambda-var-inheritable-constraints x))))
-         (push con (gethash (sb-kernel::type-class y) index))
+         (push con (gethash y index))
          (vector-push-extend con vec)))
       (lvar
        (let ((index (ensure-hash (lambda-var-eq-constraints x))))
@@ -400,9 +429,11 @@
 ;;; guaranteeing that all equivalent constraints are EQ. This
 ;;; shouldn't be called on LAMBDA-VARs with no CONSTRAINTS set.
 (defun find-or-create-constraint (kind x y not-p)
-  (declare (type lambda-var x) (type constraint-y y) (type boolean not-p))
+  ;; See FIND-CONSTRAINT about why it's best not to assert the type of Y here
+  (declare (type lambda-var x) #|(type constraint-y y)|# (type boolean not-p))
   (or (find-constraint kind x y not-p)
       (let ((new (make-constraint (length *constraint-universe*)
+                                  ;; MAKE-CONSTRAINT will type-check Y
                                   kind x y not-p)))
         (vector-push-extend new *constraint-universe*
                             (1+ (length *constraint-universe*)))
@@ -414,7 +445,7 @@
 (declaim (inline type-for-constraints-p))
 (defun type-for-constraints-p (type)
   (not (or (eq type *universal-type*)
-           (contains-hairy-type-p type))))
+           (opaque-type-p type))))
 
 ;;; Actual conset interface
 ;;;
@@ -450,13 +481,55 @@
 ;;; equality or emptiness testing.  There's also union, but that's only an
 ;;; optimisation to avoid useless copies in ADD-TEST-CONSTRAINTS and
 ;;; FIND-BLOCK-TYPE-CONSTRAINTS.
+#+bitmapped-conset
 (defmacro do-conset-elements ((constraint conset &optional result) &body body)
-  (let ((index (gensym "INDEX"))
-        (conset-vector (gensym "CONSET-VECTOR"))
-        (universe (gensym "UNIVERSE")))
+  (let ((index '#:index) ; gensym considered harmful
+        (conset-vector '#:conset-vector)
+        (universe '#:universe)
+        (word '#:word)
+        (minword '#:min)
+        (maxword '#:max))
+    (declare (ignorable word minword maxword))
     `(let ((,conset-vector (conset-vector ,conset))
-           (,universe *constraint-universe*))
+           (,universe
+             #-sb-xc-host (the simple-vector (sb-kernel:%array-data *constraint-universe*))
+             #+sb-xc-host *constraint-universe*))
        (declare (optimize speed))
+       ;; Some backends do not implement either count-leading-zeros or count-trailing-zeros
+       ;; efficiently. For those, iterating over all bits of a simple-bit-vector
+       ;; uses potentially fewer cycles than scanning for just the 1 bits.
+       ;; - Sparc added LZCNT no earlier than V9, but not on all V9 implementations
+       ;; - Risc-v only implements something if the Zbb extension is supported
+       #+(and (not sb-xc-host) (not (or sparc riscv)))
+       ;; Aligning to word boundaries is valid because MIN and MAX are merely hints about where
+       ;; nonzero bits exist.
+       (let ((,minword (floor (conset-min ,conset) sb-vm:n-word-bits))
+             (,maxword (floor (1- (conset-max ,conset)) sb-vm:n-word-bits)))
+         (aver (< (1- (conset-max ,conset)) (length ,universe)))
+         (loop for ,index of-type index-or-minus-1 from ,minword to ,maxword
+             do (let ((,word (%vector-raw-bits ,conset-vector ,index)))
+                  (declare (sb-vm:word ,word))
+                  (do-anonymous () ((= ,word 0)) ; no NIL block, so RETURN in body gets totally out
+                    (let ((,constraint
+                           (locally (declare (optimize (insert-array-bounds-checks 0)))
+                             (aref ,universe
+                                   ;; COUNT-TRAILING-ZEROS produces slightly better code than
+                                   ;; INTEGER-LENGTH.  Either iteration direction is ok.
+                                   (logior (let ((bit
+                                                   (sb-c::if-vop-existsp (:translate count-trailing-zeros)
+                                                     (prog1 (count-trailing-zeros ,word)
+                                                       ;; Clear the lowest 1 bit via the Brian Kernighan
+                                                       ;; technique (allegedly)
+                                                       (setq ,word (logand ,word (sb-vm::+-mod64 ,word -1))))
+                                                     (let ((bit (1- (integer-length ,word))))
+                                                       (setq ,word (logxor ,word (ash 1 bit)))
+                                                       bit))))
+                                             #+little-endian bit
+                                             #+big-endian (- sb-vm:n-word-bits 1 bit))
+                                           (* ,index sb-vm:n-word-bits))))))
+                      ,@body)))
+             finally (return ,result)))
+       #-(and (not sb-xc-host) (not (or sparc riscv)))
        (loop for ,index from (conset-min ,conset) below (conset-max ,conset)
              do (when (plusp (sbit ,conset-vector ,index))
                   (let ((,constraint (aref ,universe ,index)))
@@ -466,26 +539,28 @@
 (defmacro do-conset-constraints-intersection ((symbol (conset constraints) &optional result)
                                               &body body)
   (let ((min (gensym "MIN"))
-        (max (gensym "MAX")))
+        (max (gensym "MAX"))
+        (vect '#:v)
+        (i '#:i))
+    (declare (ignorable min max))
     (once-only ((conset conset)
                 (constraints constraints))
-      `(flet ((body (,symbol)
-                (declare (type constraint ,symbol))
-                ,@body))
+      `(progn
          (when ,constraints
-           (let ((,min (conset-min ,conset))
-                 (,max (conset-max ,conset))
-                 (vector #-sb-xc-host (truly-the simple-vector (%array-data ,constraints))
-                          #+sb-xc-host ,constraints))
-             #-sb-xc-host
-             (declare (optimize (insert-array-bounds-checks 0)))
-             (loop for i below (length ,constraints)
-                   for constraint = (aref vector i)
-                   do (let ((number (truly-the index (constraint-number (truly-the constraint constraint)))))
-                        (when (and (<= ,min number)
-                                   (< number ,max)
-                                   (conset-member constraint ,conset))
-                          (body constraint))))))
+           (let (#+bitmapped-conset (,min (conset-min ,conset))
+                 #+bitmapped-conset (,max (conset-max ,conset))
+                 (,vect  #-sb-xc-host (truly-the simple-vector (%array-data ,constraints))
+                         #+sb-xc-host ,constraints))
+             #-sb-xc-host (declare (optimize (insert-array-bounds-checks 0)))
+             ;; CONSTRAINTS has a fill-pointer. DOVECTOR would wrongly visit the
+             ;; entirety of the underlying simple-vector.
+             (loop for ,i below (length ,constraints)
+                   for ,symbol = (truly-the constraint (aref ,vect ,i))
+                   when #+bitmapped-conset
+                        (let ((n (truly-the index (constraint-number ,symbol))))
+                          (and (<= ,min n) (< n ,max) (conset-member ,symbol ,conset)))
+                        #-bitmapped-conset (conset-member ,symbol ,conset)
+                   do (progn ,@body))))
          ,result))))
 
 (defmacro do-eql-vars ((symbol (var constraints) &optional result) &body body)
@@ -572,6 +647,26 @@
                                    (constraint-not-p con)))))))
   (inherit-equality-constraints vars from-var constraints target))
 
+(defun inherit-constraints-excluding (vars from-var exclude constraints target)
+  (do-inheritable-constraints (con (constraints from-var))
+    (let ((eq-x (eq from-var (constraint-x con)))
+          (eq-y (eq from-var (constraint-y con))))
+      (dolist (var vars)
+        (let ((x (if eq-x var (constraint-x con)))
+              (y (if eq-y var (constraint-y con))))
+          (unless (or (eq x y)
+                      (member-if (lambda (c)
+                                   (and (not (eq c var))
+                                        (or (eq c x)
+                                            (eq c y))))
+                                 exclude))
+            (conset-add-constraint target
+                                   (constraint-kind con)
+                                   x
+                                   y
+                                   (constraint-not-p con)))))))
+  (inherit-equality-constraints-excluding vars from-var exclude constraints target))
+
 ;; Add an (EQL LAMBDA-VAR LAMBDA-VAR) constraint on VAR1 and VAR2 and
 ;; inherit each other's constraints.
 (defun add-eql-var-var-constraint (var1 var2 constraints
@@ -588,15 +683,18 @@
         (inherit-constraints (eql2) var1 constraints target))
       t)))
 
+(declaim (inline ok-lambda-var))
+(defun ok-lambda-var (lambda-var)
+  (when (and (lambda-var-p lambda-var)
+             (lambda-var-constraints lambda-var))
+    lambda-var))
+
 ;;; If REF is to a LAMBDA-VAR with CONSTRAINTs (i.e. we can do flow
 ;;; analysis on it), then return the LAMBDA-VAR, otherwise NIL.
 (declaim (inline ok-ref-lambda-var))
 (defun ok-ref-lambda-var (ref)
   (declare (type ref ref))
-  (let ((leaf (ref-leaf ref)))
-    (when (and (lambda-var-p leaf)
-               (lambda-var-constraints leaf))
-      leaf)))
+  (ok-lambda-var (ref-leaf ref)))
 
 ;;; See if LVAR's single USE is a REF to a LAMBDA-VAR and they are EQL
 ;;; according to CONSTRAINTS. Return LAMBDA-VAR if so.
@@ -667,7 +765,7 @@
 (defun add-combination-test-constraints (use constraints
                                          consequent-constraints
                                          alternative-constraints
-                                         quick-p)
+                                         quick-p &optional (nth-value 0))
   (flet ((add (fun lvar y &optional no-complement)
            (let ((x (ok-lvar-lambda-var lvar constraints)))
              (if no-complement
@@ -686,23 +784,28 @@
                                            alternative-constraints)))
          (prop (triples target)
            (map nil (lambda (constraint)
-                      (destructuring-bind (kind x y &optional not-p)
-                          constraint
-                        (when (and kind x y)
-                          (let ((x (if (lvar-p x)
-                                       (ok-lvar-lambda-var x constraints)
-                                       x)))
-                            (when x
-                              (add-test-constraint quick-p
-                                                   kind x y
-                                                   not-p constraints
-                                                   target))))))
+                      (cond ((not constraint))
+                            ((eq (car constraint) 'equality)
+                             (destructuring-bind (op x y) (cdr constraint)
+                               (add-equality-constraint op x y constraints target nil)))
+                            (t
+                             (destructuring-bind (kind x y &optional not-p)
+                                 constraint
+                               (when (and kind x y)
+                                 (let ((x (if (lvar-p x)
+                                              (ok-lvar-lambda-var x constraints)
+                                              x)))
+                                   (when x
+                                     (add-test-constraint quick-p
+                                                          kind x y
+                                                          not-p constraints
+                                                          target))))))))
                 triples)))
     (when (eq (combination-kind use) :known)
       (binding* ((info (combination-fun-info use) :exit-if-null)
                  (propagate (fun-info-constraint-propagate-if info) :exit-if-null))
         (multiple-value-bind (lvar type if else no-complement)
-            (funcall propagate use constraints)
+            (funcall propagate use constraints nth-value)
           (prop if consequent-constraints)
           (prop else alternative-constraints)
           (when (and lvar type)
@@ -741,9 +844,16 @@
                     (add 'typep (ok-lvar-lambda-var (ref-lvar node) constraints)
                          (specifier-type 'null) t)
                     (let ((use (principal-lvar-ref-use (ref-lvar use))))
-                      (when (and use
-                                 (not (ref-p use)))
-                        (process-node use))))
+                      (if use
+                          (unless (ref-p use)
+                            (process-node use))
+                          (multiple-value-bind (node nth-value) (mv-principal-lvar-ref-use (ref-lvar node))
+                            (when (combination-p node)
+                              (add-combination-test-constraints node constraints
+                                                                consequent-constraints
+                                                                alternative-constraints
+                                                                quick-p
+                                                                nth-value))))))
                    (combination
                     (unless (eq (combination-kind node) :error)
                       (let ((name (uncross
@@ -753,17 +863,23 @@
                         (add-equality-constraints name args
                                                   constraints consequent-constraints alternative-constraints)
                         (case name
-                          ((%typep %instance-typep)
+                          ((typep %typep %instance-typep)
                            (let ((type (second args)))
                              (when (constant-lvar-p type)
-                               (let ((val (lvar-value type)))
-                                 (add 'typep
-                                      (ok-lvar-lambda-var (first args) constraints)
-                                      (if (ctype-p val)
-                                          val
-                                          (let ((*compiler-error-context* node))
-                                            (specifier-type val)))
-                                      nil)))))
+                               (let* ((val (lvar-value type))
+                                      (ctype (if (ctype-p val)
+                                                 val
+                                                 (block nil
+                                                   (handler-bind ((parse-unknown-type
+                                                                    (lambda (c) c (return))))
+                                                     (careful-specifier-type val))))))
+                                 (when (and ctype
+                                            (type-for-constraints-p ctype))
+                                   (add 'typep
+                                        (ok-lvar-lambda-var (first args) constraints)
+                                        ctype
+                                        nil
+                                        (first args)))))))
                           ((eq eql)
                            (let* ((arg1 (first args))
                                   (var1 (ok-lvar-lambda-var arg1 constraints))
@@ -841,6 +957,25 @@
        (eq (numeric-type-class x) 'integer)
        (eq (numeric-type-complexp x) :real)))
 
+(defun rational-type-p (x)
+  (declare (type ctype x))
+  (and (numeric-type-p x)
+       (memq (numeric-type-class x) '(integer rational))
+       (eq (numeric-type-complexp x) :real)))
+
+(defun float-type-p (x)
+  (declare (type ctype x))
+  (and (numeric-type-p x)
+       (eq (numeric-type-class x) 'float)
+       (eq (numeric-type-complexp x) :real)))
+
+(defun ratio-type-p (x)
+  (declare (type ctype x))
+  (and (numeric-type-p x)
+       (eq (numeric-type-class x) 'rational)
+       (eq (numeric-type-complexp x) :real)
+       (csubtypep x (specifier-type 'ratio))))
+
 ;;; Given that an inequality holds on values of type X and Y, return a
 ;;; new type for X. If GREATER is true, then X was greater than Y,
 ;;; otherwise less. If OR-EQUAL is true, then the inequality was
@@ -867,13 +1002,6 @@
       (if greater
           (modified-numeric-type x :low new-bound)
           (modified-numeric-type x :high new-bound)))))
-
-;;; Return true if X is a float NUMERIC-TYPE.
-(defun float-type-p (x)
-  (declare (type ctype x))
-  (and (numeric-type-p x)
-       (eq (numeric-type-class x) 'float)
-       (eq (numeric-type-complexp x) :real)))
 
 ;;; Exactly the same as CONSTRAIN-INTEGER-TYPE, but for float numbers.
 ;;;
@@ -906,14 +1034,16 @@
                     (sb-xc:> (type-bound-number ref) (type-bound-number x))))))
     (let* ((x-bound (bound x))
            (y-bound (exclude (bound y)))
-           (new-bound (cond ((not x-bound)
-                             y-bound)
-                            ((not y-bound)
-                             x-bound)
-                            ((tighter-p y-bound x-bound)
-                             y-bound)
-                            (t
-                             x-bound))))
+           (new-bound (coerce-for-bound
+                       (cond ((not x-bound)
+                              y-bound)
+                             ((not y-bound)
+                              x-bound)
+                             ((tighter-p y-bound x-bound)
+                              y-bound)
+                             (t
+                              x-bound))
+                       (numeric-type-format x))))
       (if greater
           (modified-numeric-type x :low new-bound)
           (modified-numeric-type x :high new-bound)))))
@@ -931,8 +1061,8 @@
     (let ((bound (exclude (bound y))))
       (when bound
         (if greater
-            (make-numeric-type :low bound)
-            (make-numeric-type :high bound))))))
+            (make-numeric-union-type :low bound)
+            (make-numeric-union-type :high bound))))))
 
 (defun constrain-real (y greater or-equal)
   (let ((int (type-approximate-interval y)))
@@ -949,21 +1079,8 @@
         (let ((bound (exclude (bound int))))
           (when bound
             (if greater
-                (make-numeric-type :low bound)
-                (make-numeric-type :high bound))))))))
-
-;;; Return true if LEAF is "visible" from NODE.
-(defun leaf-visible-from-node-p (leaf node)
-  (cond
-    ((lambda-var-p leaf)
-     (and (find leaf (lexenv-vars (node-lexenv node))
-                :key #'cdr :test #'eq)
-          t))
-   ;; FIXME: Check on FUNCTIONALs (CLAMBDAs and OPTIONAL-DISPATCHes),
-   ;; not just LAMBDA-VARs.
-   (t
-    ;; Assume everything else is globally visible.
-    t)))
+                (make-numeric-union-type :low bound)
+                (make-numeric-union-type :high bound))))))))
 
 (defun contiguous-numeric-set-type (xset)
   (cond ((xset-empty-p xset)
@@ -984,10 +1101,10 @@
                            (setf max value)))
                        xset)
              (when (= (- max min) (1- count))
-               (make-numeric-type :class 'integer :low min :high max)))))
+               (make-numeric-type 'integer min max)))))
         ;; It's useful to know when something is not zero
         ((xset-member-p 0 xset)
-         (make-numeric-type :class 'integer :low 0 :high 0))))
+         (specifier-type '(eql 0)))))
 
 ;;; Compute the tightest type possible for a variable given a set of
 ;;; CONSTRAINTS.
@@ -1011,17 +1128,14 @@
         (not-xset     nil)
         (not-numeric nil)
         not-characters
-        (not-fpz     '())
         set)
     (flet ((note-not (x)
-             (if (fp-zero-p x)
-                 (push x not-fpz)
-                 (when (or constrain-symbols (null x) (not (symbolp x)))
-                   (when (null not-xset)
-                     (setf not-xset (alloc-xset)))
-                   (add-to-xset x not-xset))))
+             (when (or constrain-symbols (null x) (not (symbolp x)))
+               (when (null not-xset)
+                 (setf not-xset (alloc-xset)))
+               (add-to-xset x not-xset)))
            (intersect-result (other-type)
-             (setf type (type-approx-intersection2 type other-type))))
+             (setf type (type-intersection type other-type))))
       (declare (inline intersect-result))
       (do-propagatable-constraints (con (constraints variable))
         (let* ((kind (constraint-kind con))
@@ -1044,6 +1158,8 @@
                       (when (and ref
                                  (constant-p other))
                         (change-ref-leaf ref other)
+                        (when (eq (node-derived-type ref) *empty-type*)
+                          (pushnew ref *blocks-to-terminate*))
                         (return-from type-from-constraints))
                       (intersect-result other-type))
                      ((constant-p other)
@@ -1074,11 +1190,9 @@
            (change-ref-leaf ref (find-constant t)))
           (t
            (let* ((not-union not-type)
-                  (not-union (if (and (null not-xset) (null not-fpz))
-                               not-union
-                               (let ((excluded (make-member-type
-                                                (or not-xset (alloc-xset)) not-fpz)))
-                                 (type-union not-union excluded))))
+                  (not-union (if not-xset
+                                 (type-union not-union (make-member-type not-xset))
+                                 not-union))
                   (numeric (when not-numeric
                              (contiguous-numeric-set-type not-numeric)))
                   (not-union (if numeric
@@ -1096,24 +1210,36 @@
 (defun type-after-comparison (operator not-p current-type type)
   (case operator
     ((= eq)
-     (unless not-p
-       (multiple-value-bind (lo hi)
-           (if (numeric-type-p type)
-               (values (numeric-type-low type)
-                       (numeric-type-high type))
-               ;; Doesn't handle infinities
-               (let ((int (type-approximate-interval type)))
-                 (and int
-                      (values
-                       (interval-low int)
-                       (interval-high int)))))
-         (when (or lo hi)
-           (type-intersection current-type
-                              (type-union (make-numeric-type :low lo
-                                                             :high hi)
-                                          (make-numeric-type :complexp :complex
-                                                             :low lo
-                                                             :high hi)))))))
+     (multiple-value-bind (lo hi)
+         (if (numeric-type-p type)
+             (values (numeric-type-low type)
+                     (numeric-type-high type))
+             ;; Doesn't handle infinities
+             (let ((int (type-approximate-interval type)))
+               (and int
+                    (values
+                     (interval-low int)
+                     (interval-high int)))))
+       (if not-p
+           (when (and (csubtypep current-type (specifier-type 'integer))
+                      (integerp hi)
+                      (eql lo hi))
+             ;; Cut off an adjacent bound if it's not EQ
+             (multiple-value-bind (c-lo)
+                 (let ((int (type-approximate-interval current-type)))
+                   (and int
+                        (values
+                         (interval-low int)
+                         (interval-high int))))
+               (when (and c-lo
+                          (= hi c-lo))
+                 (type-intersection current-type
+                                    (make-numeric-union-type :low (1+ lo))))))
+           (when (or lo hi)
+             (type-intersection current-type
+                                (type-union (make-numeric-union-type :low lo
+                                                                     :high hi)
+                                            (specifier-type 'complex)))))))
     (t
      (multiple-value-bind (greater equal)
          (if not-p
@@ -1153,19 +1279,10 @@
       (when type
         (unless set
           (setf (lambda-var-unused-initial-value leaf) nil))
-        ;; CHANGE-CLASS can change the type, lower down to standard-object,
+        ;; CHANGE-CLASS can change the type,
         ;; type propagation for classes is not as important anyway.
-        (cond #-sb-xc-host
-              ((and
-                (eq sb-pcl::**boot-state** 'sb-pcl::complete)
-                (block nil
-                  (let ((standard-object (find-classoid 'standard-object)))
-                    (sb-kernel::map-type
-                     (lambda (type)
-                       (when (and (classoid-p type)
-                                  (csubtypep type standard-object))
-                         (return t)))
-                     type)))))
+        (cond ((logtest sb-kernel::ctype-contains-class
+                        (sb-kernel::type-flags type)))
               (t
                (derive-node-type ref
                                  (make-single-value-type type))
@@ -1179,7 +1296,13 @@
         ;; Find unchanged eql refs to a set variable.
         (when (lambda-var-sets leaf)
           (let (mark
-                (eq (lambda-var-eq-constraints leaf)))
+                (old-mark (ref-same-refs ref))
+                (eq (lambda-var-eq-constraints leaf))
+                ;; It's cheap to compute but not cheap to reoptimize
+                ;; everything if it's not needed.
+                ;; Some transforms ask for same-leaf-ref-p after :ir1-phases.
+                (compute (lambda-var-compute-same-refs leaf))
+                reoptimize)
             (when eq
               (loop for other-ref in (leaf-refs leaf)
                     unless (eq other-ref ref)
@@ -1189,9 +1312,32 @@
                            (unless mark
                              (setf mark (list 0))
                              (setf (ref-same-refs ref) mark))
+                           (when (and compute
+                                       (not (and old-mark
+                                                 (eq old-mark (ref-same-refs other-ref)))))
+                             (setf reoptimize t)
+                             (reoptimize-lvar (node-lvar other-ref)))
                            (setf (ref-same-refs other-ref) mark)))))
-            (when mark
-              (reoptimize-node ref))))))))
+            (when reoptimize
+              (reoptimize-lvar (node-lvar ref)))))))))
+
+(defun delete-redundant-set (set in)
+  (let ((var (set-var set)))
+    (when (and (lambda-var-p var)
+               (lambda-var-eq-constraints var))
+      (or (member set *sets-to-delete*)
+          (let* ((value (set-value set))
+                 (ref (principal-lvar-use value)))
+            (when (and (ref-p ref)
+                       (eq (ref-leaf ref) var))
+              (let ((constraint (gethash (node-lvar ref)
+                                         (lambda-var-eq-constraints var))))
+                (when (and constraint
+                           (conset-member constraint in))
+                  ;; Don't delete here because it might lead to block
+                  ;; deletion and disturb the computed constraints
+                  (push set *sets-to-delete*)
+                  t))))))))
 
 ;;;; Flow analysis
 
@@ -1210,6 +1356,39 @@
     (when lambda-var
       (add-eql-var-var-constraint var lambda-var constraints target))))
 
+;;; This function adds appropriate constraints on VARS from a local
+;;; call with arguments ARGS into the conset TARGET. Since local calls
+;;; can participate in recursive dataflow, we clear any variable
+;;; constraints before adding new ones.
+(defun constraint-propagate-from-args (args vars constraints target)
+  (loop for var in vars
+        for val in args
+        when (and val (lambda-var-constraints var))
+          do (let ((new (add-set-constraints var val constraints)))
+               (conset-clear-lambda-var target var)
+               (when new
+                 (conset-union target new))
+
+               (let* ((arg-var (ok-lvar-lambda-var val constraints))
+                      (type (if arg-var
+                                ;; Not strictly necessary to grab the
+                                ;; type from constraints here straight
+                                ;; away, but speeds up convergence.
+                                (type-from-constraints arg-var constraints (lvar-type val))
+                                (lvar-type val))))
+                 (when (type-for-constraints-p type)
+                   (conset-add-constraint target 'typep var type nil))
+                 (when arg-var
+                   ;; Don't inherit constraints that have one of the
+                   ;; lambda vars, it would be about the value it's
+                   ;; bound around the call, not what it will be at
+                   ;; the bind site.
+                   (inherit-constraints-excluding (list var) arg-var
+                                                  vars
+                                                  constraints target))
+                 (add-eq-constraint var val target)
+                 (add-var-result-constraints var val target target)))))
+
 ;;; Local propagation
 ;;; -- [TODO: For any LAMBDA-VAR ref with a type check, add that
 ;;;    constraint.]
@@ -1223,24 +1402,19 @@
     (typecase node
       (bind
        (let ((fun (bind-lambda node)))
-         (functional-kind-case fun
-           (let
-            (loop with call = (lvar-dest (node-lvar (first (lambda-refs fun))))
-                  for var in (lambda-vars fun)
-                  and val in (combination-args call)
-                  when (and val (lambda-var-constraints var))
-                  do (let ((type (lvar-type val)))
-                       (when (type-for-constraints-p type)
-                         (conset-add-constraint gen 'typep var type nil)))
-                     (maybe-add-eql-var-var-constraint var val gen)
-                     (add-var-result-constraints var val gen)))
-           (mv-let
-            (add-mv-let-result-constraints (lvar-dest (node-lvar (first (lambda-refs fun)))) fun gen)))))
+         (when (functional-kind-eq fun nil optional)
+           (dolist (var (lambda-vars fun))
+             (let ((type (leaf-defined-type var)))
+               (when (and (lambda-var-constraints var)
+                          (type-for-constraints-p type)
+                          (not (lambda-var-arg-info var)))
+                 (conset-add-constraint gen 'typep var type nil)))))))
       (ref
        (when (ok-ref-lambda-var node)
          (maybe-add-eql-var-lvar-constraint node gen)
          (when preprocess-refs-p
            (constrain-ref-type node gen))))
+      (delay)
       (cast
        (let* ((lvar (cast-value node))
               (var (ok-lvar-lambda-var lvar gen))
@@ -1250,33 +1424,35 @@
            (conset-add-constraint-to-eql gen 'typep var atype nil))
          (constraint-propagate-back lvar 'typep atype gen gen nil)))
       (cset
-       (binding* ((var (set-var node))
-                  (nil (lambda-var-p var) :exit-if-null)
-                  (nil (lambda-var-constraints var) :exit-if-null))
-         (when (policy node (or (and (= speed 3) (> speed compilation-speed))
-                                (> debug 1)))
-           (let ((type (lambda-var-type var)))
+       (unless (and preprocess-refs-p
+                    (delete-redundant-set node gen))
+         (binding* ((var (set-var node))
+                    (nil (lambda-var-p var) :exit-if-null)
+                    (nil (lambda-var-constraints var) :exit-if-null))
+           (when (policy node (or (and (= speed 3) (> speed compilation-speed))
+                                  (> debug 1)))
+             (let ((type (lambda-var-type var)))
+               (when (type-for-constraints-p type)
+                 (do-eql-vars (other (var gen))
+                   (unless (eql other var)
+                     (conset-add-constraint gen 'typep other type nil))))))
+
+           (let ((new (add-set-constraints var (set-value node) gen)))
+             (conset-clear-lambda-var gen var)
+             (when new
+               (conset-union gen new)))
+
+           (let ((type (single-value-type (node-derived-type node))))
              (when (type-for-constraints-p type)
-               (do-eql-vars (other (var gen))
-                 (unless (eql other var)
-                   (conset-add-constraint gen 'typep other type nil))))))
-
-         (let ((new (add-set-constraints var (set-value node) gen)))
-           (conset-clear-lambda-var gen var)
-           (when new
-             (conset-union gen new)))
-
-         (let ((type (single-value-type (node-derived-type node))))
-           (when (type-for-constraints-p type)
-             (conset-add-constraint gen 'typep var type nil)))
-         (unless (policy node (> compilation-speed speed))
-           (maybe-add-eql-var-var-constraint var (set-value node) gen))
-         (add-eq-constraint var (set-value node) gen)
-         (conset-add-constraint gen 'set var var nil)
-         (when (node-lvar node)
-           (conset-add-lvar-lambda-var-eql gen (node-lvar node) var))))
-      (combination
-       (case (combination-kind node)
+               (conset-add-constraint gen 'typep var type nil)))
+           (unless (policy node (> compilation-speed speed))
+             (maybe-add-eql-var-var-constraint var (set-value node) gen))
+           (add-eq-constraint var (set-value node) gen)
+           (conset-add-constraint gen 'set var var nil)
+           (when (node-lvar node)
+             (conset-add-lvar-lambda-var-eql gen (node-lvar node) var)))))
+      (basic-combination
+       (case (basic-combination-kind node)
          (:known
           (unless (and preprocess-refs-p
                        (try-equality-constraint node gen))
@@ -1299,16 +1475,34 @@
                                       not-p))))
                    constraints))))
          (:local
-          (let ((fun (combination-lambda node))
-                (call-in (combination-constraints-in node)))
-
-            (when (and (functional-kind-eq fun nil assignment optional cleanup)
-                       (not (and call-in
-                                 (conset= call-in gen))))
-              (setf (combination-constraints-in node)
-                    (copy-conset gen))
-              (when (boundp '*constraint-blocks*)
-                (enqueue-block-for-constraints (lambda-block fun))))))))))
+          (let* ((fun (combination-lambda node))
+                 (vars (lambda-vars fun))
+                 (args (basic-combination-args node)))
+            (functional-kind-case fun
+              ((let)
+               (loop for var in vars
+                     for val in args
+                     when (and val (lambda-var-constraints var))
+                       do (let ((type (lvar-type val)))
+                            (when (type-for-constraints-p type)
+                              (conset-add-constraint gen 'typep var type nil)))
+                          (maybe-add-eql-var-var-constraint var val gen)
+                          (add-var-result-constraints var val gen)))
+              ((assignment)
+               ;; TODO: mv-combinations are too hairy.
+               (when (combination-p node)
+                 (constraint-propagate-from-args args vars (copy-conset gen) gen)))
+              ((nil optional cleanup)
+               ;; TODO: mv-combinations are too hairy.
+               (when (combination-p node)
+                 (let ((new (copy-conset gen))
+                       (call-in (combination-constraints-in node)))
+                   (constraint-propagate-from-args args vars gen new)
+                   (unless (and call-in (conset= call-in new))
+                     (setf (combination-constraints-in node) new)
+                     (enqueue-block-for-constraints (lambda-block fun))))))
+              ((mv-let)
+               (add-mv-let-result-constraints vars args gen)))))))))
   gen)
 
 (defun constraint-propagate-if (block gen)
@@ -1395,10 +1589,7 @@
                  (when (block-type-check (lambda-block fun))
                    ;; This is optimistic, make sure it's going to be
                    ;; processed.
-                   (setf (lambda-var-unused-initial-value var) t))
-                 (loop for ref in (lambda-var-refs var)
-
-                       do (setf (ref-same-refs ref) nil))))))
+                   (setf (lambda-var-unused-initial-value var) t))))))
       (frob fun)
       (dolist (let (lambda-lets fun))
         (frob let)))))
@@ -1418,10 +1609,9 @@
 
 ;;; Join the constraints coming from the predecessors of BLOCK on
 ;;; every constrained variable into the constraint set IN.
-(defun join-type-constraints (in block &optional equality-only predecessor-outs)
+(defun join-type-constraints (in block predecessor-outs &optional equality-only all-previous-outs-computed)
   (let ((vars '())
-        (equality-vars)
-        (predecessors (block-pred block)))
+        (equality-vars))
     (flet ((find-vars (out)
              (do-conset-elements (con out)
                (let ((kind  (constraint-kind con))
@@ -1439,28 +1629,15 @@
                    (pushnew (constraint-x con) equality-vars :test #'eq)
                    (when (lambda-var/vector-length-p y)
                      (pushnew y equality-vars)))))))
-      (cond (predecessor-outs
-             (find-vars (car predecessor-outs)))
-            (t
-             (loop for pred in predecessors
-                   do
-                   (let ((out (block-out-for-successor pred block)))
-                     (when out
-                       (find-vars out)
-                       (return)))))))
+      (find-vars (car predecessor-outs)))
     (dolist (var vars)
       (let ((in-var-type *empty-type*))
         (flet ((compute-type (out)
                  (setq in-var-type
                        (type-union in-var-type
                                    (type-from-constraints var out *universal-type*)))))
-          (if predecessor-outs
-              (dolist (out predecessor-outs)
-                (compute-type out))
-              (dolist (pred predecessors)
-                (let ((out (block-out-for-successor pred block)))
-                  (when out
-                    (compute-type out))))))
+          (dolist (out predecessor-outs)
+            (compute-type out)))
 
         (when (type-for-constraints-p in-var-type)
           ;; Remove the existing constraints to avoid joining them again later.
@@ -1473,39 +1650,46 @@
                                                     nil)
                          in))))
     (dolist (var equality-vars)
-      (join-equality-constraints var block in))))
+      (join-equality-constraints var block in predecessor-outs all-previous-outs-computed))))
 
 (defun compute-block-in (block join-types-p)
   (let ((in nil)
-        (bind (block-start-node block)))
+        (bind (block-start-node block))
+        (all-previous-outs-computed t)
+        outs)
     (cond
       ;; Use constraints from the local calls to this function
       ((and (bind-p bind)
-            (functional-kind-eq (bind-lambda bind) nil assignment optional cleanup))
-       (let ((fun (bind-lambda bind))
-             (outs))
+            ;; LETs and ASSIGNMENTs have first order control flow
+            ;; (their function heads are no longer linked to the
+            ;; component head) so don't need special treatment here.
+            (functional-kind-eq (bind-lambda bind) nil optional cleanup))
+       (let ((fun (bind-lambda bind)))
          (loop for ref in (lambda-refs fun)
                for call = (node-dest ref)
                for call-in = (and call
                                   (combination-constraints-in call))
-               when call-in
-               do (if in
-                      (conset-intersection in call-in)
-                      (setf in (copy-conset call-in)))
-                  (push call-in outs))
-         (when (rest outs)
-           (join-type-constraints in block (not join-types-p) outs))))
+               do (cond (call-in
+                         (if in
+                             (conset-intersection in call-in)
+                             (setf in (copy-conset call-in)))
+                         (push call-in outs))
+                        (call
+                         (setf all-previous-outs-computed nil))))))
       (t
        (dolist (pred (block-pred block))
          ;; If OUT has not been calculated, assume it to be the universal
          ;; set.
          (let ((out (block-out-for-successor pred block)))
-           (when out
-             (if in
-                 (conset-intersection in out)
-                 (setq in (copy-conset out))))))
-       (when (rest (block-pred block))
-         (join-type-constraints in block (not join-types-p)))))
+           (cond ((not out)
+                  (setf all-previous-outs-computed nil))
+                 (t
+                  (push out outs)
+                  (if in
+                      (conset-intersection in out)
+                      (setq in (copy-conset out)))))))))
+    (when (rest outs)
+      (join-type-constraints in block (nreverse outs) (not join-types-p) all-previous-outs-computed))
     (or in (make-conset))))
 
 (defun update-block-in (block join-types-p)
@@ -1530,7 +1714,7 @@
             (bind (block-start-node block))
             fun)
         (if (and (bind-p bind)
-                 (functional-kind-eq (setf fun (bind-lambda bind)) nil assignment optional cleanup))
+                 (functional-kind-eq (setf fun (bind-lambda bind)) nil optional cleanup))
             (loop for ref in (lambda-refs fun)
                   for call = (node-dest ref)
                   for call-block = (and call
@@ -1548,24 +1732,10 @@
               (rest-of-blocks block)))))
     (values (leading-blocks) (rest-of-blocks))))
 
-;;; Append OBJ to the end of LIST as if by NCONC but only if it is not
-;;; a member already.
-(defun nconc-new (obj list)
-  (do ((x list (cdr x))
-       (prev nil x))
-      ((endp x) (if prev
-                    (progn
-                      (setf (cdr prev) (list obj))
-                      list)
-                    (list obj)))
-    (when (eql (car x) obj)
-      (return-from nconc-new list))))
-
-(defvar *constraint-blocks*)
-
 (defun enqueue-block-for-constraints (block)
   (when (block-type-check block)
-    (setq *constraint-blocks* (nconc-new block *constraint-blocks*))))
+    (setf (block-worklist-flag block) t)
+    (setq *constraint-blocks-pending* t)))
 
 (defun find-and-propagate-constraints (component)
   (clear-flags component)
@@ -1577,7 +1747,8 @@
     ;; USE-RESULT-CONSTRAINTS later.
     (dolist (block leading-blocks)
       (setf (block-in block) (compute-block-in block t))
-      (find-block-type-constraints block t))
+      (find-block-type-constraints block t)
+      (setf (block-worklist-flag block) nil))
     ;; We can only start joining types on blocks in which
     ;; constraint propagation might have to run multiple times (to
     ;; fixpoint) once all type constraints are definitely
@@ -1587,21 +1758,23 @@
     ;; done, hence any inherited type constraints from such
     ;; constraints will be wrong as well.
     (dolist (join-types-p '(nil t))
-      (let ((*constraint-blocks* (copy-list rest-of-blocks)))
-        ;; The rest of the blocks.
-        (dolist (block rest-of-blocks)
-          (aver (eq block (pop *constraint-blocks*)))
-          (setf (block-in block) (compute-block-in block join-types-p))
-          (mapc #'enqueue-block-for-constraints
-                (find-block-type-constraints block nil)))
-        ;; Propagate constraints
-        (loop for block = (pop *constraint-blocks*)
-              while block do
-              (unless (or (block-delete-p block)
-                          (eq block (component-tail component)))
+      ;; The rest of the blocks.
+      (dolist (block rest-of-blocks)
+        (setf (block-in block) nil)
+        (setf (block-worklist-flag block) t))
+
+      (loop
+        (let ((*constraint-blocks-pending* nil))
+          ;; Propagate constraints
+          (do-blocks (block component)
+            (unless (block-delete-p block)
+              (when (block-worklist-flag block)
+                (setf (block-worklist-flag block) nil)
                 (when (update-block-in block join-types-p)
                   (mapc #'enqueue-block-for-constraints
-                        (find-block-type-constraints block nil)))))))
+                        (find-block-type-constraints block nil))))))
+          (unless *constraint-blocks-pending*
+            (return)))))
 
     rest-of-blocks))
 
@@ -1618,10 +1791,17 @@
         (setf (if-alternative-constraints last) nil)
         (setf (if-consequent-constraints last) nil))))
 
-  (let (*blocks-to-terminate*)
+  (let (*blocks-to-terminate*
+        *sets-to-delete*)
     (dolist (block (find-and-propagate-constraints component))
       (unless (block-delete-p block)
         (use-result-constraints block)))
+    #+sb-devel
+    (when (and *compiler-trace-output*
+               (memq :constraints *compile-trace-targets*))
+      (do-blocks (block component)
+        (print-constraints block)))
     (loop for node in *blocks-to-terminate*
-          do (maybe-terminate-block node nil)))
+          do (maybe-terminate-block node nil))
+    (mapc #'delete-set *sets-to-delete*))
   (values))

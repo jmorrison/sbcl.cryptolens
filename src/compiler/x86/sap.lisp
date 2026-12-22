@@ -86,7 +86,6 @@
   (:results (int :scs (unsigned-reg)))
   (:result-types unsigned-num)
   (:translate sap-int)
-  (:policy :fast-safe)
   (:generator 1
     (move int sap)))
 (define-vop (int-sap)
@@ -95,7 +94,6 @@
   (:results (sap :scs (sap-reg)))
   (:result-types system-area-pointer)
   (:translate int-sap)
-  (:policy :fast-safe)
   (:generator 1
     (move sap int)))
 
@@ -110,7 +108,6 @@
   (:results (res :scs (sap-reg) :from (:argument 0)
                  :load-if (not (location= ptr res))))
   (:result-types system-area-pointer)
-  (:policy :fast-safe)
   (:generator 1
     (cond ((and (sc-is ptr sap-reg) (sc-is res sap-reg)
                 (not (location= ptr res)))
@@ -133,7 +130,6 @@
   (:args (ptr1 :scs (sap-reg) :target res)
          (ptr2 :scs (sap-reg)))
   (:arg-types system-area-pointer system-area-pointer)
-  (:policy :fast-safe)
   (:results (res :scs (signed-reg) :from (:argument 0)))
   (:result-types signed-num)
   (:generator 1
@@ -141,6 +137,29 @@
     (inst sub res ptr2)))
 
 ;;;; mumble-SYSTEM-REF and mumble-SYSTEM-SET
+
+(defun emit-cas-sap-ref (size signedp sap offset oldval newval result eax)
+  (move eax oldval)
+  (inst cmpxchg (make-ea size :base sap :index offset :scale 1)
+        (case size
+          ;; FIXME: These cases are *very* broken and I don't know how to
+          ;; make them do what I want. The underlying issue that not all GPRs
+          ;; have an adressable byte-sized and word-sized register. So this call
+          ;; to MAKE-RANDOM-TN something that doesn't match the low
+          ;; 8 or 16 bits of the full-sized register, apparently. The thing is,
+          ;; all we need is for the instruction emitter to emit the correct bits,
+          ;; because the source data are actually in the right place in the
+          ;; full register. Unfortunately, if I make no attempt to change the size
+          ;; of the source register to match the EA, we get an error in
+          ;; MATCHING-OPERAND-SIZE. It's entirely a problem in our x86 assembler.
+          ;; There is no syntax to do what this should do.
+          (:byte (make-random-tn (sc-or-lose 'byte-reg) (tn-offset newval)))
+          (:word (make-random-tn (sc-or-lose 'word-reg) (tn-offset newval)))
+          (t newval))
+        :lock)
+  (if (and signedp (neq size :dword))
+      (inst movsx result (ecase size (:byte al-tn) (:word ax-tn)))
+      (move result eax)))
 
 (macrolet ((def-system-ref-and-set (ref-name
                                     set-name
@@ -150,9 +169,22 @@
                                     &optional signed)
              (let ((temp-sc (symbolicate size "-REG")))
                `(progn
+                  ,@(when (implements-cas-sap-ref ref-name)
+                      `((define-vop (,(symbolicate "CAS-" ref-name))
+                          (:translate (cas ,ref-name))
+                          (:args (oldval :scs (,sc) :target eax)
+                                 (newval :scs (,sc))
+                                 (sap :scs (sap-reg))
+                                 (offset :scs (signed-reg)))
+                          (:arg-types ,type ,type system-area-pointer signed-num)
+                          (:results (result :scs (,sc)))
+                          (:result-types ,type)
+                          (:temporary (:sc unsigned-reg :offset eax-offset
+                                       :from (:argument 0) :to :result) eax)
+                          (:generator 3
+                            (emit-cas-sap-ref ,size ,signed sap offset oldval newval result eax)))))
                   (define-vop (,ref-name)
                     (:translate ,ref-name)
-                    (:policy :fast-safe)
                     (:args (sap :scs (sap-reg))
                            (offset :scs (signed-reg immediate)))
                     (:arg-types system-area-pointer signed-num)
@@ -173,7 +205,6 @@
                                               :index offset)))))))
                   (define-vop (,set-name)
                     (:translate ,set-name)
-                    (:policy :fast-safe)
                     (:args (value :scs (,sc))
                            (sap :scs (sap-reg))
                            (offset :scs (signed-reg immediate)))
@@ -211,7 +242,6 @@
 
 (define-vop ()
   (:translate sap-ref-double)
-  (:policy :fast-safe)
   (:args (sap :scs (sap-reg))
          (offset :scs (signed-reg immediate)))
   (:arg-types system-area-pointer signed-num)
@@ -228,7 +258,6 @@
 
 (define-vop ()
   (:translate %set-sap-ref-double)
-  (:policy :fast-safe)
   (:args (value :scs (double-reg))
          (sap :scs (sap-reg))
          (offset :scs (signed-reg)))
@@ -241,7 +270,6 @@
 
 (define-vop ()
   (:translate sap-ref-single)
-  (:policy :fast-safe)
   (:args (sap :scs (sap-reg))
          (offset :scs (signed-reg immediate)))
   (:arg-types system-area-pointer signed-num)
@@ -258,7 +286,6 @@
 
 (define-vop ()
   (:translate %set-sap-ref-single)
-  (:policy :fast-safe)
   (:args (value :scs (single-reg))
          (sap :scs (sap-reg))
          (offset :scs (signed-reg)))
@@ -269,7 +296,6 @@
 
 (define-vop ()
   (:translate sap-ref-long)
-  (:policy :fast-safe)
   (:args (sap :scs (sap-reg))
          (offset :scs (signed-reg)))
   (:arg-types system-area-pointer signed-num)
@@ -283,7 +309,6 @@
 
 (define-vop (vector-sap)
   (:translate vector-sap)
-  (:policy :fast-safe)
   (:args (vector :scs (descriptor-reg) :target sap))
   (:results (sap :scs (sap-reg)))
   (:result-types system-area-pointer)

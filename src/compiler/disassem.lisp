@@ -153,7 +153,7 @@
 (defstruct (arg (:constructor %make-arg (name))
                 (:copier nil)
                 (:predicate nil))
-  (name nil :type symbol)
+  (name nil :type symbol :read-only t)
   (fields nil :type list)
 
   (value nil :type (or list integer))
@@ -168,12 +168,12 @@
                                (:constructor make-inst-format
                                              (name length default-printer args))
                                (:copier nil))
-  (name nil)
-  (args nil :type list)
+  (name nil :read-only t)
+  (args nil :type list :read-only t)
 
-  (length 0 :type disassem-length)               ; in bytes
+  (length 0 :type disassem-length :read-only t)               ; in bytes
 
-  (default-printer nil :type list))
+  (default-printer nil :type list :read-only t))
 (declaim (freeze-type arg instruction-format))
 
 ;;; A FUNSTATE holds the state of any arguments used in a disassembly
@@ -338,8 +338,10 @@
                  arg-specs)))))
 
 (defun %def-inst-format (name inherit length printer &rest arg-specs)
-  (let ((args (if inherit (copy-list (format-args (format-or-lose inherit)))))
-        (seen))
+  (declare (inline make-inst-format))
+  (let* ((inherit (and inherit (format-or-lose inherit)))
+         (args (and inherit (copy-list (format-args inherit))))
+         (seen))
     (dolist (arg-spec arg-specs)
       (let* ((arg-name (car arg-spec))
              (properties (cdr arg-spec)))
@@ -357,7 +359,11 @@
                  (rplaca cell (apply #'modify-arg (copy-structure (car cell))
                                      length properties)))))))
     (setf (get name 'inst-format)
-          (make-inst-format name (bits-to-bytes length) printer args))))
+          (make-inst-format name (bits-to-bytes length)
+                            (or printer
+                                (and inherit
+                                     (sb-disassem::format-default-printer inherit)))
+                            args))))
 
 (defun modify-arg (arg format-length
                    &key   (value nil value-p)

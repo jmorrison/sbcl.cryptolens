@@ -7,10 +7,7 @@
 
 #+generational
 (flet ((reg (offset sc)
-         (make-random-tn
-          :kind :normal
-          :sc (sc-or-lose sc)
-          :offset offset))
+         (make-random-tn (sc-or-lose sc) offset))
        (reverse-pairs (list)
          (let (result)
            (loop for (a b) on list by #'cddr
@@ -60,7 +57,7 @@
                       #-sb-thread
                       (progn
                         ;; Each of these loads of a fixup loads the address of a linkage table entry,
-                        ;; that is, if ALIEN-LINKAGE-TABLE-SPACE-START is #xF0200000, then the first load puts
+                        ;; that is, if ALIEN-LINKAGE-SPACE-START is #xF0200000, then the first load puts
                         ;; #xF0200000+something, not the address of current_control_frame_pointer,
                         ;; into register nl2.
                         ;; This is kinda dumb because first of all we could have calculated the address

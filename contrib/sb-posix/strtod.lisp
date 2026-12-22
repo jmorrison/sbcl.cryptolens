@@ -1,13 +1,13 @@
 (in-package "SB-POSIX")
 
 (defun strtod (string)
-  "Parse the string INPUT and return a double-precision float,
-and a secondary value, the number of characters consumed."
+  "Parse STRING into a double-precision float.
+As the second value, return the number of characters consumed."
   (flet ((strtod/base-string (chars offset)
            (declare (simple-base-string chars))
            ;; On x86, dx arrays are quicker to make than aliens.
            (sb-int:dx-let ((end (make-array 1 :element-type 'sb-ext:word)))
-             (sb-sys:with-pinned-objects (chars)
+             (sb-sys:with-pinned-objects (chars #-c-stack-is-control-stack end)
                (let* ((base (sb-sys:sap+ (sb-sys:vector-sap chars) offset))
                       (answer
                        (handler-case

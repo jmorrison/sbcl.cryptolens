@@ -30,18 +30,54 @@
   (storew x (current-nfp-tn vop) (tn-offset y)))
 
 (define-move-fun (load-fp-immediate 1) (vop x y)
-                 ((single-immediate) (single-reg)
-                  (double-immediate) (double-reg))
+                 ((fp-immediate) (single-reg)
+                  (fp-immediate) (double-reg)
+                  (fp-immediate) (complex-single-reg)
+                  (fp-immediate) (complex-double-reg))
   (let ((x (tn-value x)))
-    (cond ((or (eql x $0f0)
-               (eql x $0d0))
+    (cond ((eql x #c(0d0 0d0))
+           (inst movi y 0 :2d))
+          ((member x '(0f0 0d0 #c(0f0 0f0)))
            (inst fmov y zr-tn))
-          ((encode-fp-immediate  x)
+          ((encode-fp-immediate x)
            (inst fmov y x))
-          ((load-immediate-word tmp-tn (if (double-float-p x)
-                                           (double-float-bits x)
-                                           (single-float-bits x))
-                                t)
+          ((when (and (typep x '(complex float))
+                      (eql (realpart x) (imagpart x)))
+             (let* ((real (realpart x))
+                    (vector-size (typecase real
+                                   (double-float :2d)
+                                   (t :2s))))
+               (cond ((encode-fp-immediate real)
+                      (inst fmov y real vector-size)
+                      t)
+                     ((let ((bits (if (double-float-p real)
+                                      (ldb (byte 64 0)
+                                           (double-float-bits real))
+                                      (ldb (byte 32 0)
+                                           (single-float-bits real)))))
+                        (when (movi-immediate-p bits vector-size)
+                          (inst movi y bits vector-size)
+                          t)))))))
+          ((and (typep x '(complex float))
+                (member (imagpart x) '(0f0 0d0))
+                (encode-fp-immediate (realpart x)))
+           (inst fmov y (realpart x)))
+          ((block nil
+             (load-immediate-word tmp-tn (etypecase x
+                                           (double-float
+                                            (double-float-bits x))
+                                           (single-float
+                                            (single-float-bits x))
+                                           ((complex single-float)
+                                            (ldb (byte 64 0)
+                                                 (logior (ash (single-float-bits (imagpart x)) 32)
+                                                         (ldb (byte 32 0)
+                                                              (single-float-bits (realpart x))))))
+                                           ((complex double-float)
+                                            (if (eql (imagpart x) 0d0)
+                                                (double-float-bits (realpart x))
+                                                (return))))
+                                  t))
            (inst fmov y tmp-tn))
           (t
            (load-inline-constant y x)))))
@@ -79,14 +115,13 @@
 
 (define-vop (move-from-double)
   (:args (x :scs (double-reg) :to :save))
-  (:results (y))
   (:note "float to pointer coercion")
   (:temporary (:scs (non-descriptor-reg) :offset lr-offset) lr)
   (:results (y :scs (descriptor-reg)))
   (:generator 13
     (with-fixed-allocation (y lr
                             double-float-widetag
-                            double-float-value-slot)
+                            double-float-size)
       (storew x y double-float-value-slot other-pointer-lowtag))))
 
 (define-move-vop move-from-double :move (double-reg) (descriptor-reg))
@@ -160,7 +195,7 @@
     (:results (y :scs (complex-single-reg) :load-if (not (location= x y))))
     (:note "complex single float move")
     (:generator 0
-      (move-complex-double y x)))
+      (move y x :8b)))
 (define-move-vop complex-single-move :move
   (complex-single-reg) (complex-single-reg))
 
@@ -170,7 +205,7 @@
   (:results (y :scs (complex-double-reg) :load-if (not (location= x y))))
   (:note "complex double float move")
   (:generator 0
-    (move-complex-double y x)))
+    (move y x :16b)))
 (define-move-vop complex-double-move :move
   (complex-double-reg) (complex-double-reg))
 
@@ -256,7 +291,7 @@
   (:generator 2
     (sc-case y
       (complex-double-reg
-       (move-complex-double y x))
+       (move y x))
       (complex-double-stack
        (storew x nfp (tn-offset y))))))
 (define-move-vop move-complex-double-float-arg :move-arg
@@ -277,7 +312,6 @@
 (define-vop (float-op)
   (:args (x) (y))
   (:results (r))
-  (:policy :fast-safe)
   (:note "inline float arithmetic")
   (:vop-var vop)
   (:save-p :compute-only))
@@ -290,9 +324,12 @@
                 (:arg-types ,ptype ,ptype)
                 (:result-types ,ptype))))
   (frob single-float-op single-reg single-float)
-  (frob double-float-op double-reg double-float))
+  (frob double-float-op double-reg double-float)
+  (frob complex-single-op complex-single-reg complex-single-float)
+  (frob complex-double-op complex-double-reg complex-double-float))
 
-(macrolet ((frob (op inst sname scost dname dcost)
+(macrolet ((frob (op inst sname scost dname dcost
+                  &optional cinst csname cscost cdname cdcost)
              `(progn
                 (define-vop (,sname single-float-op)
                   (:translate ,op)
@@ -301,18 +338,89 @@
                 (define-vop (,dname double-float-op)
                   (:translate ,op)
                   (:generator ,dcost
-                    (inst ,inst r x y))))))
-  (frob + fadd +/single-float 2  +/double-float 2)
-  (frob - fsub -/single-float 2 -/double-float 2)
+                    (inst ,inst r x y)))
+                ,(when csname
+                   `(define-vop (,csname complex-single-op)
+                      (:translate ,op)
+                      (:generator ,cscost
+                        (inst ,cinst r x y :2s))))
+                ,(when cdname
+                   `(define-vop (,cdname complex-double-op)
+                      (:translate ,op)
+                      (:generator ,cdcost
+                        (inst ,cinst r x y :2d)))))))
+  (frob + fadd +/single-float 2 +/double-float 2
+          fadd +/complex-single-float 3 +/complex-double-float 3)
+  (frob - fsub -/single-float 2 -/double-float 2
+          fsub -/complex-single-float 3 -/complex-double-float 3)
   (frob * fmul */single-float 4  */double-float 5)
   (frob / fdiv //single-float 12 //double-float 19))
 
-(macrolet ((frob (name inst translate sc type)
+;;; Real-complex and complex-real arithmetic
+(macrolet ((frob (op inst cost duplicatep
+                  single-real-complex-name single-complex-real-name
+                  double-real-complex-name double-complex-real-name)
+             (flet ((gen (real-complex-name complex-real-name
+                          real-type complex-type real-sc complex-sc
+                          complex-inst-size)
+                      (list
+                       (when real-complex-name
+                         `(define-vop (,real-complex-name)
+                            (:translate ,op)
+                            (:args (x :scs (,real-sc)) (y :scs (,complex-sc)))
+                            (:results (r :scs (,complex-sc)))
+                            ,@(when (eq duplicatep t) `((:temporary (:sc ,complex-sc) dup)))
+                            (:arg-types ,real-type ,complex-type)
+                            (:result-types ,complex-type)
+                            (:generator ,cost
+                               ,@(cond ((integerp duplicatep)
+                                        `((inst ,inst r y x ,complex-inst-size ,duplicatep)))
+                                       (duplicatep
+                                        `((inst zip1 dup x x ,complex-inst-size)
+                                          (inst ,inst r dup y ,complex-inst-size)))
+                                       (t
+                                        `((inst ,inst r x y ,complex-inst-size)))))))
+                       (when complex-real-name
+                         `(define-vop (,complex-real-name)
+                            (:translate ,op)
+                            (:args (x :scs (,complex-sc)) (y :scs (,real-sc)))
+                            (:results (r :scs (,complex-sc)))
+                            ,@(when (eq duplicatep t) `((:temporary (:sc ,complex-sc) dup)))
+                            (:arg-types ,complex-type ,real-type)
+                            (:result-types ,complex-type)
+                            (:generator ,cost
+                              ,@(cond ((integerp duplicatep)
+                                       `((inst ,inst r x y ,complex-inst-size ,duplicatep)))
+                                      (duplicatep
+                                       `((inst zip1 dup y y ,complex-inst-size)
+                                         (inst ,inst r x dup ,complex-inst-size)))
+                                      (t
+                                       `((inst ,inst r x y ,complex-inst-size))))))))))
+               `(progn
+                  ,@(gen single-real-complex-name single-complex-real-name
+                         'single-float 'complex-single-float
+                         'single-reg 'complex-single-reg ':2s)
+                  ,@(gen double-real-complex-name double-complex-real-name
+                         'double-float 'complex-double-float
+                         'double-reg 'complex-double-reg ':2d)))))
+  (frob + fadd 3 nil
+        +/real-complex-single-float +/complex-real-single-float
+        +/real-complex-double-float +/complex-real-double-float)
+  (frob - fsub 3 nil
+        -/real-complex-single-float -/complex-real-single-float
+        -/real-complex-double-float -/complex-real-double-float)
+  (frob * fmul 6 0
+        */real-complex-single-float */complex-real-single-float
+        */real-complex-double-float */complex-real-double-float)
+  (frob / fdiv 20 t
+        nil //complex-real-single-float
+        nil //complex-real-double-float))
+
+(macrolet ((frob (name inst translate sc type &rest suffix)
              `(define-vop (,name)
                 (:args (x :scs (,sc)))
                 (:results (y :scs (,sc)))
                 (:translate ,translate)
-                (:policy :fast-safe)
                 (:arg-types ,type)
                 (:result-types ,type)
                 (:note "inline float arithmetic")
@@ -320,17 +428,56 @@
                 (:save-p :compute-only)
                 (:generator 1
                   (note-this-location vop :internal-error)
-                  (inst ,inst y x)))))
+                  (inst ,inst y x ,@suffix)))))
   (frob abs/single-float fabs abs single-reg single-float)
   (frob abs/double-float fabs abs double-reg double-float)
   (frob %negate/single-float fneg %negate single-reg single-float)
-  (frob %negate/double-float fneg %negate double-reg double-float))
+  (frob %negate/double-float fneg %negate double-reg double-float)
+  (frob %negate/complex-single-float fneg %negate
+        complex-single-reg complex-single-float :2s)
+  (frob %negate/complex-double-float fneg %negate
+        complex-double-reg complex-double-float :2d))
+
+
+(deftransform conjugate ((number) (:or ((complex-double-float) *)
+                                       ((complex-single-float) *)) *
+                         :vop t)
+  t)
+
+(macrolet ((frob (name sc type real-inst-size complex-inst-size)
+             `(define-vop (,name)
+                (:args (x :scs (,sc)))
+                (:results (r :scs (,sc) :from :load))
+                (:translate conjugate)
+                (:arg-types ,type)
+                (:result-types ,type)
+                (:generator 1
+                   (inst fneg r x ,complex-inst-size)
+                   (inst ins r 0 x 0 ,real-inst-size)))))
+  (frob conjugate/complex-single-float complex-single-reg complex-single-float :s :2s)
+  (frob conjugate/complex-double-float complex-double-reg complex-double-float :d :2d))
+
+(macrolet ((frob (name sc type complex-inst-size cost ext-shift ext-type)
+             `(define-vop (,name)
+                (:args (x :scs (,sc)) (y :scs (,sc)))
+                (:results (r :scs (,sc)))
+                (:translate *)
+                (:arg-types ,type ,type)
+                (:result-types ,type)
+                (:temporary (:sc ,sc) real imag)
+                (:generator ,cost
+                  (inst fmul real y x ,complex-inst-size 0)
+                  (inst fneg imag y ,complex-inst-size)
+                  (inst ext imag imag y ,ext-shift ,ext-type)
+                  (inst fmul imag imag x ,complex-inst-size 1)
+                  (inst fadd r real imag ,complex-inst-size)))))
+  (frob */complex-single-float complex-single-reg complex-single-float :2s 13 4 :8b)
+  (frob */complex-double-float complex-double-reg complex-double-float :2d 17 8 :16b))
 
 (define-vop (fsqrtd)
   (:args (x :scs (double-reg)))
   (:results (y :scs (double-reg)))
   (:translate %sqrt)
-  (:policy :fast-safe)
   (:arg-types double-float)
   (:result-types double-float)
   (:note "inline float arithmetic")
@@ -341,8 +488,7 @@
 (define-vop (fsqrts)
   (:args (x :scs (single-reg)))
   (:results (y :scs (single-reg)))
-  (:translate %sqrt)
-  (:policy :fast-safe)
+  (:translate %sqrtf)
   (:arg-types single-float)
   (:result-types single-float)
   (:note "inline float arithmetic")
@@ -354,14 +500,13 @@
 
 (define-vop (float-compare)
   (:args (x) (y))
-  (:variant-vars is-=)
-  (:policy :fast-safe)
+  (:variant-vars quiet)
   (:note "inline float comparison")
   (:vop-var vop)
   (:save-p :compute-only)
   (:generator 3
     (note-this-location vop :internal-error)
-    (if is-=
+    (if quiet
         (inst fcmp x y)
         (inst fcmpe x y))))
 
@@ -373,34 +518,35 @@
   (frob single-float-compare single-reg single-float)
   (frob double-float-compare double-reg double-float))
 
-(macrolet ((frob (translate cond sname dname is-=)
+(macrolet ((frob (translate cond sname dname quiet)
              `(progn
                 (define-vop (,sname single-float-compare)
                   (:translate ,translate)
                   (:conditional ,cond)
-                  (:variant ,is-=))
+                  (:variant ,quiet))
                 (define-vop (,dname double-float-compare)
                   (:translate ,translate)
                   (:conditional ,cond)
-                  (:variant ,is-=)))))
+                  (:variant ,quiet)))))
   (frob < :mi </single-float </double-float nil)
+  (frob quiet< :mi quiet</single-float quiet</double-float t)
   (frob > :gt >/single-float >/double-float nil)
   (frob <= :ls <=/single-float <=/double-float nil)
   (frob >= :ge >=/single-float >=/double-float nil)
-  (frob = :eq =/single-float =/double-float t))
+  (frob = :eq =/single-float =/double-float nil)
+  (frob quiet= :eq quiet=/single-float quiet=/double-float t))
 
 (define-vop (float-compare-zero)
   (:args (x))
   (:info y)
   (:ignore y)
-  (:variant-vars is-=)
-  (:policy :fast-safe)
+  (:variant-vars quiet)
   (:note "inline float comparison")
   (:vop-var vop)
   (:save-p :compute-only)
   (:generator 2
     (note-this-location vop :internal-error)
-    (if is-=
+    (if quiet
         (inst fcmp x 0)
         (inst fcmpe x 0))))
 
@@ -409,25 +555,97 @@
                 (:args (x :scs (,sc)))
                 (:arg-types ,ptype (:constant, constant-type)))))
   (frob single-float-compare-zero single-reg single-float
-        (single-float $-0f0 $0f0))
+        (single-float -0f0 0f0))
   (frob double-float-compare-zero double-reg double-float
-        (double-float $-0d0 $0d0)))
+        (double-float -0d0 0d0)))
 
-(macrolet ((frob (translate cond sname dname is-=)
+(macrolet ((frob (translate cond sname dname quiet)
              `(progn
                 (define-vop (,sname single-float-compare-zero)
                   (:translate ,translate)
                   (:conditional ,cond)
-                  (:variant ,is-=))
+                  (:variant ,quiet))
                 (define-vop (,dname double-float-compare-zero)
                   (:translate ,translate)
                   (:conditional ,cond)
-                  (:variant ,is-=)))))
+                  (:variant ,quiet)))))
   (frob < :mi </single-float-zero </double-float-zero nil)
+  (frob quiet< :mi quiet</single-float-zero quiet</double-float-zero t)
   (frob > :gt >/single-float-zero >/double-float-zero nil)
   (frob <= :ls <=/single-float-zero <=/double-float-zero nil)
   (frob >= :ge >=/single-float-zero >=/double-float-zero nil)
-  (frob = :eq eql/single-float-zero eql/double-float-zero t))
+  (frob = :eq =/single-float-zero =/double-float-zero nil)
+  (frob quiet= :eq quiet=/single-float-zero quiet=/double-float-zero t))
+
+(macrolet ((define-complex-float-=
+               (complex-complex-name complex-real-name real-complex-name
+                eql-complex-complex-name
+                complex-sc complex-type real-sc real-type
+                float-size byte-size)
+             `(progn
+                (define-vop (,complex-complex-name)
+                  (:translate =)
+                  (:args (x :scs (,complex-sc))
+                         (y :scs (,complex-sc (fp-immediate
+                                               (zerop (tn-value tn))))))
+                  (:arg-types ,complex-type ,complex-type)
+                  (:temporary (:sc ,complex-sc) mask)
+                  (:conditional :eq)
+                  (:vop-var vop)
+                  (:generator 3
+                    (when (sc-is y fp-immediate)
+                      (setf y (tn-value y)))
+                    (inst fcmeq mask x y ,float-size)
+                    ,(if (eq real-type 'double-float)
+                         `(inst xtn mask mask :2s))
+                    (inst umov tmp-tn mask 0 :d)
+                    (inst cmn tmp-tn 1)))
+                (define-vop (,eql-complex-complex-name)
+                  (:translate eql)
+                  (:args (x :scs (,complex-sc))
+                         (y :scs (,complex-sc (fp-immediate
+                                               (member (tn-value tn) '(#c(0d0 0d0) #c(0f0 0f0)))))))
+                  (:arg-types ,complex-type ,complex-type)
+                  (:temporary (:sc ,complex-sc
+                                   ,@(when (eq real-type 'single-float)
+                                       `(:unused-if (and (sc-is y fp-immediate)
+                                                         (eql (tn-value y) #c(0f0 0f0))))))
+                              mask)
+                  (:conditional :ne)
+                  (:vop-var vop)
+                  (:generator 3
+                    (when (sc-is y fp-immediate)
+                      (setf y 0))
+
+                    ,@(if (eq real-type 'double-float)
+                          `((inst cmeq mask x y ,byte-size)
+                            (inst uminv mask mask ,byte-size)
+                            (inst umov tmp-tn mask 0 :b)
+                            (inst cmp tmp-tn 0))
+                          `((cond ((eq y 0)
+                                   (inst umov tmp-tn x 0 :d)
+                                   (inst cmn tmp-tn 0)
+                                   (change-vop-flags vop '(:eq)))
+                                  (t
+                                   (inst cmeq mask x y ,byte-size)
+                                   (inst umov tmp-tn mask 0 :d)
+                                   (inst cmn tmp-tn 1)
+                                   (change-vop-flags vop '(:eq))))))))
+                (define-vop (,real-complex-name ,complex-complex-name)
+                  (:args (x :scs (,real-sc)) (y :scs (,complex-sc)))
+                  (:arg-types ,real-type ,complex-type))
+                (define-vop (,complex-real-name ,complex-complex-name)
+                  (:args (x :scs (,complex-sc)) (y :scs (,real-sc (fp-immediate
+                                                                   (zerop (tn-value tn))))))
+                  (:arg-types ,complex-type ,real-type)))))
+  (define-complex-float-=
+      =/complex-single-float =/complex-real-single-float
+      =/real-complex-single-float eql/complex-single-float
+    complex-single-reg complex-single-float single-reg single-float :2s :8b)
+  (define-complex-float-=
+      =/complex-double-float =/complex-real-double-float
+      =/real-complex-double-float eql/complex-double-float
+    complex-double-reg complex-double-float double-reg double-float :2d :16b))
 
 ;;;; Conversion:
 
@@ -437,7 +655,6 @@
                (:results (y :scs (,to-sc)))
                (:arg-types ,from-type)
                (:result-types ,to-type)
-               (:policy :fast-safe)
                (:note "inline float coercion")
                (:translate ,translate)
                (:vop-var vop)
@@ -461,7 +678,6 @@
                 (:results (y :scs (,to-sc)))
                 (:arg-types ,from-type)
                 (:result-types ,to-type)
-                (:policy :fast-safe)
                 (:note "inline float coercion")
                 (:translate ,translate)
                 (:vop-var vop)
@@ -483,7 +699,6 @@
                 (:arg-types ,from-type)
                 (:result-types signed-num)
                 (:translate ,trans)
-                (:policy :fast-safe)
                 (:note "inline float truncate")
                 (:vop-var vop)
                 (:save-p :compute-only)
@@ -508,7 +723,6 @@
   (:arg-types signed-num)
   (:result-types single-float)
   (:translate make-single-float)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 4
     (sc-case bits
@@ -521,7 +735,7 @@
       (signed-stack
        (sc-case res
          (single-reg
-          (loadw res (current-nfp-tn vop) (tn-offset res)))
+          (loadw res (current-nfp-tn vop) (tn-offset bits)))
          (single-stack
           (unless (location= bits res)
             (loadw temp (current-nfp-tn vop) (tn-offset bits))
@@ -536,7 +750,6 @@
   (:result-types double-float)
   (:translate make-double-float)
   (:temporary (:sc unsigned-reg) temp)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 2
     (inst orr temp lo-bits (lsl hi-bits 32))
@@ -553,7 +766,6 @@
   (:arg-types signed-num)
   (:result-types double-float)
   (:translate %make-double-float)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 2
     (sc-case res
@@ -571,17 +783,15 @@
   (:arg-types single-float)
   (:result-types signed-num)
   (:translate single-float-bits)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 4
     (sc-case bits
       (signed-reg
        (sc-case float
          (single-reg
-          (inst fmov bits float)
-          (inst sxtw bits bits))
+          (inst smov bits float 0 :s))
          (single-stack
-          (inst ldrsw (32-bit-reg bits)
+          (inst ldrsw bits
                 (@ (current-nfp-tn vop)
                    (load-store-offset (ash (tn-offset float) 3)))))
          (descriptor-reg
@@ -589,12 +799,7 @@
       (signed-stack
        (sc-case float
          (single-reg
-          (storew (32-bit-reg float) (current-nfp-tn vop) (tn-offset bits)))
-         ((single-stack descriptor-reg)
-          ;; Fun and games: This also affects PPC, silently.
-          ;; Hopefully it's a non-issue, but I'd rather have the
-          ;; explicit error than a silent miscompilation.
-          (bug "Unable to extract single-float bits from ~S to ~S" float bits)))))))
+          (storew (32-bit-reg float) (current-nfp-tn vop) (tn-offset bits))))))))
 
 (define-vop (double-float-bits)
   (:args (float :scs (double-reg descriptor-reg)))
@@ -602,7 +807,6 @@
   (:arg-types double-float)
   (:result-types signed-num)
   (:translate double-float-bits)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 5
     (sc-case float
@@ -623,15 +827,13 @@
   (:arg-types double-float)
   (:result-types signed-num)
   (:translate double-float-high-bits)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 5
     (sc-case float
       (double-reg
-       (inst fmov hi-bits float)
-       (inst asr hi-bits hi-bits 32))
+       (inst smov hi-bits float 1 :s))
       (double-stack
-        (inst ldr (32-bit-reg hi-bits)
+        (inst ldrsw hi-bits
               (@ (current-nfp-tn vop)
                  (load-store-offset
                   (+ (tn-byte-offset float)
@@ -639,7 +841,7 @@
                          0
                          4))))))
       (descriptor-reg
-       (inst ldrsw (32-bit-reg hi-bits)
+       (inst ldrsw hi-bits
              (@ float
                 (- (+ (* double-float-value-slot n-word-bytes)
                       (if (eq *backend-byte-order* :big-endian)
@@ -654,13 +856,11 @@
   (:arg-types double-float)
   (:result-types unsigned-num)
   (:translate double-float-low-bits)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 5
     (sc-case float
       (double-reg
-       (inst fmov lo-bits float)
-       (inst and lo-bits lo-bits (ldb (byte 32 0) -1)))
+       (inst fmov (32-bit-reg lo-bits) float))
       (double-stack
        (inst ldr (32-bit-reg lo-bits)
              (@ (current-nfp-tn vop)
@@ -689,10 +889,12 @@
   (:results (res :scs (unsigned-reg)))
   (:result-types unsigned-num)
   (:translate floating-point-modes)
-  (:policy :fast-safe)
+  (:temporary (:sc unsigned-reg) tmp2)
   (:generator 3
     (inst mrs res :fpsr)
+    (inst and res res (load-immediate-word tmp-tn #xf800009f))
     (inst mrs tmp-tn :fpcr)
+    (inst and tmp-tn tmp-tn (load-immediate-word tmp2 #x3ff8f00))
     (inst orr res res tmp-tn)))
 
 (define-vop (set-floating-point-modes)
@@ -701,10 +903,11 @@
   (:arg-types unsigned-num)
   (:result-types unsigned-num)
   (:translate (setf floating-point-modes))
-  (:policy :fast-safe)
   (:generator 3
-    (inst msr :fpsr new)
-    (inst msr :fpcr new)
+    (inst and tmp-tn new (load-immediate-word tmp-tn #xf800009f))
+    (inst msr :fpsr tmp-tn)
+    (inst and tmp-tn new (load-immediate-word tmp-tn #x3ff8f00))
+    (inst msr :fpcr tmp-tn)
     (move res new)))
 
 ;;;; Complex float VOPs
@@ -713,20 +916,20 @@
   (:translate complex)
   (:args (real :scs (single-reg) :target r
                :load-if (not (location= real r)))
-         (imag :scs (single-reg) :to :save))
+         (imag :scs (single-reg)))
   (:arg-types single-float single-float)
-  (:results (r :scs (complex-single-reg) :from (:argument 0)
+  (:results (r :scs (complex-single-reg)
                :load-if (not (sc-is r complex-single-stack))))
   (:result-types complex-single-float)
   (:note "inline complex single-float creation")
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 5
     (sc-case r
       (complex-single-reg
-       (unless (eql (tn-offset r) (tn-offset real))
-         (inst s-mov r real))
-       (inst ins r 1 imag 0 :s))
+       (cond ((location= r real)
+              (inst ins r 1 imag 0 :s))
+             (t
+              (inst zip1 r real imag :2s))))
       (complex-single-stack
        (let ((nfp (current-nfp-tn vop))
              (offset (tn-offset r)))
@@ -750,14 +953,14 @@
                :load-if (not (sc-is r complex-double-stack))))
   (:result-types complex-double-float)
   (:note "inline complex double-float creation")
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 5
     (sc-case r
       (complex-double-reg
-       (unless (eql (tn-offset r) (tn-offset real))
-         (inst s-mov r real))
-       (inst ins r 1 imag 0 :d))
+       (cond ((location= r real)
+              (inst ins r 1 imag 0 :d))
+             (t
+              (inst zip1 r real imag :2d))))
       (complex-double-stack
        (let ((nfp (current-nfp-tn vop))
              (offset (tn-offset r)))
@@ -777,15 +980,15 @@
   (:results (r :scs (single-reg)))
   (:result-types single-float)
   (:variant-vars slot)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 3
     (sc-case x
       (complex-single-reg
-       (inst ins r 0 x (ecase slot
-                           (:real 0)
-                           (:imag 1))
-             :s))
+       (ecase slot
+         (:real
+          (move-float r x))
+         (:imag
+          (inst dup r x :s 1))))
       (complex-single-stack
        (inst ldr r
              (@ (current-nfp-tn vop)
@@ -812,15 +1015,15 @@
   (:results (r :scs (double-reg)))
   (:result-types double-float)
   (:variant-vars slot)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 3
     (sc-case x
       (complex-double-reg
-       (inst ins r 0 x (ecase slot
-                           (:real 0)
-                           (:imag 1))
-             :d))
+       (ecase slot
+         (:real
+          (move-float r x))
+         (:imag
+          (inst dup r x :d 1))))
       (complex-double-stack
        (loadw r (current-nfp-tn vop) (+ (ecase slot (:real 0) (:imag 1))
                                         (tn-offset x)))))))
@@ -835,9 +1038,27 @@
   (:note "complex double float imagpart")
   (:variant :imag))
 
+(defknown swap-complex ((complex float)) (complex float)
+    (foldable flushable movable always-translatable))
+(defoptimizer (swap-complex derive-type) ((x))
+  (sb-c::lvar-type x))
+(defun swap-complex (x)
+  (complex (imagpart x) (realpart x)))
+(macrolet ((def (name sc type &body insts)
+             `(define-vop (,name)
+                (:translate swap-complex)
+                (:args (x :scs (,sc)))
+                (:arg-types ,type)
+                (:results (r :scs (,sc)))
+                (:result-types ,type)
+                (:generator 2 ,@insts))))
+  (def swap-complex/complex-single-float complex-single-reg complex-single-float
+    (inst rev64 r x :2s))
+  (def swap-complex/complex-double-float complex-double-reg complex-double-float
+    (inst ext r x x 8 :16b)))
+
 (define-vop ()
   (:translate round-double)
-  (:policy :fast-safe)
   (:args (x :scs (double-reg) :target r))
   (:arg-types double-float (:constant symbol))
   (:info mode)
@@ -852,7 +1073,6 @@
 
 (define-vop ()
   (:translate round-single)
-  (:policy :fast-safe)
   (:args (x :scs (single-reg) :target r))
   (:arg-types single-float (:constant symbol))
   (:info mode)

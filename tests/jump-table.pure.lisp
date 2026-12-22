@@ -1,7 +1,8 @@
-(unless (gethash 'sb-c:jump-table sb-c::*backend-parsed-vops*)
+(unless (gethash 'sb-c:jump-table sb-c::*backend-template-names*)
   (invoke-restart 'run-tests::skip-file))
 
-(with-test (:name :symbol-case-as-jump-table)
+(with-test (:name :symbol-case-as-jump-table
+                  :fails-on :sb-cover-for-internals) ; lp#2131957
   ;; Assert that a prototypical example of (CASE symbol ...)
   ;; was converted to a jump table.
   (let ((c (sb-kernel:fun-code-header #'sb-debug::parse-trace-options)))
@@ -108,20 +109,26 @@
 (defstruct f)
 
 (declaim (freeze-type a b c d e f))
-(defun typecase-jump-table (x)
-  (typecase x
+(macrolet ((guts ()
+ `(typecase x
     (a 'is-a)
     (b 'is-b)
     (c 'is-c)
-    ((or d e) 'is-d-or-e)
-    (f 'is-f)))
-(compile 'typecase-jump-table)
+    ((or d e) (print 'is-d-or-e))
+    (f 'is-f))))
+  (defun typecase-jump-table (x) (guts))
+  (defun typecase-no-jump-table (x)
+    (declare (optimize compilation-speed))
+    (guts)))
 
 (with-test (:name :typecase-jump-table)
-  (assert (eql (sb-kernel:code-jump-table-words
-                (sb-kernel:fun-code-header #'typecase-jump-table))
-               ;; 6 cases including NIL return, plus the size
-               7)))
+  (flet ((check (name n)
+           (compile name)
+           (let ((code (sb-kernel:fun-code-header (symbol-function name))))
+             (assert (eql (sb-kernel:code-jump-table-words code) n)))))
+    ;; 6 cases including NIL return, plus the size
+    (check 'typecase-jump-table 7)
+    (check 'typecase-no-jump-table 1)))
 
 (with-test (:name :duplicates)
   (checked-compile-and-assert
@@ -131,9 +138,11 @@
     ((#\a) 0)
     ((#\b) nil)))
 
-(with-test (:name :array-subtype-dispatch-table)
+(with-test (:name :array-subtype-dispatch-table
+            :skipped-on (not (or :x86 :x86-64 :arm64))
+            :fails-on :sb-cover-for-internals) ; lp#2131957
   (assert (> (sb-kernel:code-jump-table-words
-              (sb-kernel:fun-code-header #'sb-kernel:vector-subseq*))
+              (sb-kernel:fun-code-header #'sb-kernel:vector-subseq))
              20)))
 
 (with-test (:name :cleanups)
@@ -154,3 +163,60 @@
    ((2 197) 2)
    ((3 97) 3)
    ((4 399) 4)))
+
+(with-test (:name :deletion-notes)
+  (checked-compile
+   `(lambda (key)
+      (declare (optimize sb-c:jump-table))
+      (when (or (eq key 'm)
+                (eq key 'c)
+                (eq key 'd)
+                (eq key 'ab))
+        key))
+   :allow-notes nil))
+
+(with-test (:name :quick-minperfect-hash)
+  (checked-compile-and-assert
+      ()
+      `(lambda ()
+         (declare (notinline boole))
+         (case (boole boole-xor 0 0)
+           ((-104) 0)
+           ((-28 -41 -38 -99 -110 -81) 0)
+           (t 1)))
+    (() 1))
+  #+sb-unicode
+  (checked-compile
+   `(lambda (p1)
+      (declare (type character p1))
+      (the
+       (or
+        (member #:g3953324 #:g3953325 #:|baaaabbbbabaababbb|
+                #:|baaabbaabbbabbba|
+                ,(make-symbol (map 'string #'code-char '(18689 30023 3247 59527 37241 35427))))
+        standard-char)
+       p1))))
+
+(with-test (:name :should-use-jump-table)
+  (assert (= (sb-kernel:code-jump-table-words
+              (sb-kernel:fun-code-header
+               (checked-compile `(lambda (x y)
+                                   (declare (fixnum x))
+                                   (let ((bits (logand x 7)))
+                                     (case bits
+                                       (0 (print 'foo))
+                                       (1 (cons 'a y))
+                                       (2 (cons y 'zook))
+                                       (3 "hi")))))))
+             5))
+  (assert (= (sb-kernel:code-jump-table-words
+              (sb-kernel:fun-code-header
+               (checked-compile `(lambda (x y)
+                                   (declare (fixnum x))
+                                   (let ((bits (logand x 3)))
+                                     (case bits
+                                       (0 (print 'foo))
+                                       (1 (cons 'a y))
+                                       (2 (cons y 'zook))
+                                       (3 "hi")))))))
+             5)))

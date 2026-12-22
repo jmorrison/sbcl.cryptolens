@@ -108,9 +108,7 @@
 (defun copy-fp-reg-to-fr0 (reg)
   (aver (not (zerop (tn-offset reg))))
   (inst fstp fr0-tn)
-  (inst fld (make-random-tn :kind :normal
-                            :sc (sc-or-lose 'double-reg)
-                            :offset (1- (tn-offset reg)))))
+  (inst fld (make-random-tn (sc-or-lose 'double-reg) (1- (tn-offset reg)))))
 ;;; Using Fxch then Fst to restore the original reg contents.
 #+nil
 (defun copy-fp-reg-to-fr0 (reg)
@@ -182,31 +180,28 @@
 ;;; stored in a more precise form on chip. Anyhow, might as well use
 ;;; the feature. It can be turned off by hacking the
 ;;; "immediate-constant-sc" in vm.lisp.
-(eval-when (:compile-toplevel :execute)
-  (setf *read-default-float-format*
-        #+long-float 'cl:long-float #-long-float 'cl:double-float))
 (define-move-fun (load-fp-constant 2) (vop x y)
   ((fp-constant) (single-reg double-reg #+long-float long-reg))
   (let ((value (tn-value x)))
     (with-empty-tn@fp-top(y)
-      (cond ((or (eql value $0f0) (eql value $0d0) #+long-float (eql value $0l0))
+      (cond ((zerop value)
              (inst fldz))
-            ((sb-xc:= value $1e0)
+            ((sb-xc:= value 1l0)
              (inst fld1))
             #+long-float
-            ((= value (coerce pi *read-default-float-format*))
+            ((= value pi)
              (inst fldpi))
             #+long-float
-            ((= value (log 10e0 2e0))
+            ((= value (log 10l0 2l0))
              (inst fldl2t))
             #+long-float
-            ((= value (log 2.718281828459045235360287471352662e0 2e0))
+            ((= value (log 2.718281828459045235360287471352662L0 2l0))
              (inst fldl2e))
             #+long-float
-            ((= value (log 2e0 10e0))
+            ((= value (log 2l0 10l0))
              (inst fldlg2))
             #+long-float
-            ((= value (log 2e0 2.718281828459045235360287471352662e0))
+            ((= value (log 2l0 2.718281828459045235360287471352662L0))
              (inst fldln2))
             (t (warn "ignoring bogus i387 constant ~A" value))))))
 
@@ -220,33 +215,25 @@
          (inst fld value))
         (double-reg
          (inst fldd value))))))
-(eval-when (:compile-toplevel :execute)
-  (setf *read-default-float-format* 'cl:single-float))
 
 ;;;; complex float move functions
 
 (defun complex-single-reg-real-tn (x)
-  (make-random-tn :kind :normal :sc (sc-or-lose 'single-reg)
-                  :offset (tn-offset x)))
+  (make-random-tn (sc-or-lose 'single-reg) (tn-offset x)))
 (defun complex-single-reg-imag-tn (x)
-  (make-random-tn :kind :normal :sc (sc-or-lose 'single-reg)
-                  :offset (1+ (tn-offset x))))
+  (make-random-tn (sc-or-lose 'single-reg) (1+ (tn-offset x))))
 
 (defun complex-double-reg-real-tn (x)
-  (make-random-tn :kind :normal :sc (sc-or-lose 'double-reg)
-                  :offset (tn-offset x)))
+  (make-random-tn (sc-or-lose 'double-reg) (tn-offset x)))
 (defun complex-double-reg-imag-tn (x)
-  (make-random-tn :kind :normal :sc (sc-or-lose 'double-reg)
-                  :offset (1+ (tn-offset x))))
+  (make-random-tn (sc-or-lose 'double-reg) (1+ (tn-offset x))))
 
 #+long-float
 (defun complex-long-reg-real-tn (x)
-  (make-random-tn :kind :normal :sc (sc-or-lose 'long-reg)
-                  :offset (tn-offset x)))
+  (make-random-tn (sc-or-lose 'long-reg) (tn-offset x)))
 #+long-float
 (defun complex-long-reg-imag-tn (x)
-  (make-random-tn :kind :normal :sc (sc-or-lose 'long-reg)
-                  :offset (1+ (tn-offset x))))
+  (make-random-tn (sc-or-lose 'long-reg) (1+ (tn-offset x))))
 
 ;;; X is source, Y is destination.
 (define-move-fun (load-complex-single 2) (vop x y)
@@ -449,10 +436,10 @@
   (:results (y :scs (descriptor-reg)))
   (:generator 2
      (ecase (sb-c::constant-value (sb-c::tn-leaf x))
-       ($0f0 (load-symbol-value y *fp-constant-0f0*))
-       ($1f0 (load-symbol-value y *fp-constant-1f0*))
-       ($0d0 (load-symbol-value y *fp-constant-0d0*))
-       ($1d0 (load-symbol-value y *fp-constant-1d0*))
+       (0f0 (load-symbol-value y *fp-constant-0f0*))
+       (1f0 (load-symbol-value y *fp-constant-1f0*))
+       (0d0 (load-symbol-value y *fp-constant-0d0*))
+       (1d0 (load-symbol-value y *fp-constant-1d0*))
        #+long-float
        (0l0 (load-symbol-value y *fp-constant-0l0*))
        #+long-float
@@ -773,7 +760,6 @@
            (:results (r :scs (single-reg single-stack)))
            (:arg-types single-float single-float)
            (:result-types single-float)
-           (:policy :fast-safe)
            (:note "inline float arithmetic")
            (:vop-var vop)
            (:save-p :compute-only)
@@ -914,7 +900,6 @@
            (:results (r :scs (double-reg double-stack)))
            (:arg-types double-float double-float)
            (:result-types double-float)
-           (:policy :fast-safe)
            (:note "inline float arithmetic")
            (:vop-var vop)
            (:save-p :compute-only)
@@ -1054,7 +1039,6 @@
            (:results (r :scs (long-reg)))
            (:arg-types long-float long-float)
            (:result-types long-float)
-           (:policy :fast-safe)
            (:note "inline float arithmetic")
            (:vop-var vop)
            (:save-p :compute-only)
@@ -1148,7 +1132,6 @@
                (:args (x :scs (,sc) :target fr0))
                (:results (y :scs (,sc)))
                (:translate ,translate)
-               (:policy :fast-safe)
                (:arg-types ,type)
                (:result-types ,type)
                (:temporary (:sc double-reg :offset fr0-offset
@@ -1182,33 +1165,42 @@
   (:args (x) (y))
   (:temporary (:sc word-reg :offset eax-offset :from :eval) temp)
   (:conditional :e)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:save-p :compute-only)
   (:note "inline float comparison")
   (:ignore temp)
+  (:variant-vars quiet)
+  (:variant nil)
   (:generator 3
-     (note-this-location vop :internal-error)
-     (cond
+    (note-this-location vop :internal-error)
+    (cond
       ;; x is in ST0; y is in any reg.
       ((zerop (tn-offset x))
-       (inst fucom y))
+       (if quiet
+           (inst fucom y)
+           (inst fcom y)))
       ;; y is in ST0; x is in another reg.
       ((zerop (tn-offset y))
-       (inst fucom x))
+       (if quiet
+           (inst fucom x)
+           (inst fcom x)))
       ;; x and y are the same register, not ST0
       ((location= x y)
        (inst fxch x)
-       (inst fucom fr0-tn)
+       (if quiet
+           (inst fucom fr0-tn)
+           (inst fcom fr0-tn))
        (inst fxch x))
       ;; x and y are different registers, neither ST0.
       (t
        (inst fxch x)
-       (inst fucom y)
+       (if quiet
+           (inst fucom y)
+           (inst fcom y))
        (inst fxch x)))
-     (inst fnstsw)                      ; status word to ax
-     (inst and ah-tn #x45)              ; C3 C2 C0
-     (inst cmp ah-tn #x40)))
+    (inst fnstsw)                       ; status word to ax
+    (inst and ah-tn #x45)               ; C3 C2 C0
+    (inst cmp ah-tn #x40)))
 
 (define-vop (=/single-float =/float)
   (:translate =)
@@ -1221,6 +1213,14 @@
   (:args (x :scs (double-reg))
          (y :scs (double-reg)))
   (:arg-types double-float double-float))
+
+(define-vop (quiet=/single-float =/single-float)
+  (:variant t)
+  (:translate quiet=))
+
+(define-vop (quiet=/double-float =/double-float)
+  (:variant t)
+  (:translate quiet=))
 
 #+long-float
 (define-vop (=/long-float =/float)
@@ -1237,43 +1237,56 @@
   (:temporary (:sc single-reg :offset fr0-offset :from :eval) fr0)
   (:temporary (:sc word-reg :offset eax-offset :from :eval) temp)
   (:conditional :e)
-  (:policy :fast-safe)
   (:note "inline float comparison")
   (:ignore temp)
+  (:variant-vars quiet)
+  (:variant nil)
   (:generator 3
     ;; Handle a few special cases.
     (cond
-     ;; y is ST0.
-     ((and (sc-is y single-reg) (zerop (tn-offset y)))
+      ;; y is ST0.
+      ((and (sc-is y single-reg) (zerop (tn-offset y)))
+       (sc-case x
+         (single-reg
+          (if quiet
+              (inst fucom x)
+              (inst fcom x)))
+         ((single-stack descriptor-reg)
+          (if quiet
+              (inst fucom (if (sc-is x single-stack)
+                             (ea-for-sf-stack x)
+                             (ea-for-sf-desc x)))
+              (inst fcom (if (sc-is x single-stack)
+                             (ea-for-sf-stack x)
+                             (ea-for-sf-desc x))))))
+       (inst fnstsw)                    ; status word to ax
+       (inst and ah-tn #x45))
+
+      ;; general case when y is not in ST0
+      (t
+       ;; x to ST0
       (sc-case x
         (single-reg
-         (inst fcom x))
+         (unless (zerop (tn-offset x))
+           (copy-fp-reg-to-fr0 x)))
         ((single-stack descriptor-reg)
+         (inst fstp fr0)
          (if (sc-is x single-stack)
-             (inst fcom (ea-for-sf-stack x))
-           (inst fcom (ea-for-sf-desc x)))))
-      (inst fnstsw)                     ; status word to ax
-      (inst and ah-tn #x45))
-
-     ;; general case when y is not in ST0
-     (t
-      ;; x to ST0
-      (sc-case x
-         (single-reg
-          (unless (zerop (tn-offset x))
-                  (copy-fp-reg-to-fr0 x)))
-         ((single-stack descriptor-reg)
-          (inst fstp fr0)
-          (if (sc-is x single-stack)
-              (inst fld (ea-for-sf-stack x))
-            (inst fld (ea-for-sf-desc x)))))
+             (inst fld (ea-for-sf-stack x))
+             (inst fld (ea-for-sf-desc x)))))
       (sc-case y
         (single-reg
-         (inst fcom y))
+         (if quiet
+             (inst fucom y)
+             (inst fcom y)))
         ((single-stack descriptor-reg)
-         (if (sc-is y single-stack)
-             (inst fcom (ea-for-sf-stack y))
-           (inst fcom (ea-for-sf-desc y)))))
+         (if quiet
+             (inst fucom (if (sc-is y single-stack)
+                            (ea-for-sf-stack y)
+                            (ea-for-sf-desc y)))
+             (inst fcom (if (sc-is y single-stack)
+                            (ea-for-sf-stack y)
+                            (ea-for-sf-desc y))))))
       (inst fnstsw)                     ; status word to ax
       (inst and ah-tn #x45)             ; C3 C2 C0
       (inst cmp ah-tn #x01)))))
@@ -1286,46 +1299,74 @@
   (:temporary (:sc double-reg :offset fr0-offset :from :eval) fr0)
   (:temporary (:sc word-reg :offset eax-offset :from :eval) temp)
   (:conditional :e)
-  (:policy :fast-safe)
   (:note "inline float comparison")
   (:ignore temp)
+  (:variant-vars quiet)
+  (:variant nil)
   (:generator 3
     ;; Handle a few special cases
     (cond
-     ;; y is ST0.
-     ((and (sc-is y double-reg) (zerop (tn-offset y)))
+      ;; y is ST0.
+      ((and (sc-is y double-reg) (zerop (tn-offset y)))
+       (sc-case x
+         (double-reg
+          (if quiet
+              (inst fucom x)
+              (inst fcomd x)))
+         ((double-stack descriptor-reg)
+          (if quiet
+              (inst fucom
+                    (if (sc-is x double-stack)
+                        (ea-for-df-stack x)
+                        (ea-for-df-desc x)))
+              (inst fcomd
+                    (if (sc-is x double-stack)
+                        (ea-for-df-stack x)
+                        (ea-for-df-desc x))))))
+       (inst fnstsw)                    ; status word to ax
+       (inst and ah-tn #x45))
+
+      ;; General case when y is not in ST0.
+      (t
+       ;; x to ST0
       (sc-case x
         (double-reg
-         (inst fcomd x))
+         (unless (zerop (tn-offset x))
+           (copy-fp-reg-to-fr0 x)))
         ((double-stack descriptor-reg)
+         (inst fstp fr0)
          (if (sc-is x double-stack)
-             (inst fcomd (ea-for-df-stack x))
-           (inst fcomd (ea-for-df-desc x)))))
-      (inst fnstsw)                     ; status word to ax
-      (inst and ah-tn #x45))
-
-     ;; General case when y is not in ST0.
-     (t
-      ;; x to ST0
-      (sc-case x
-         (double-reg
-          (unless (zerop (tn-offset x))
-                  (copy-fp-reg-to-fr0 x)))
-         ((double-stack descriptor-reg)
-          (inst fstp fr0)
-          (if (sc-is x double-stack)
-              (inst fldd (ea-for-df-stack x))
-            (inst fldd (ea-for-df-desc x)))))
+             (inst fldd (ea-for-df-stack x))
+             (inst fldd (ea-for-df-desc x)))))
       (sc-case y
         (double-reg
-         (inst fcomd y))
+         (if quiet
+             (inst fucom y)
+             (inst fcomd y)))
         ((double-stack descriptor-reg)
-         (if (sc-is y double-stack)
-             (inst fcomd (ea-for-df-stack y))
-           (inst fcomd (ea-for-df-desc y)))))
+         (if quiet
+             (inst fucom
+                   (if (sc-is y double-stack)
+                       (ea-for-df-stack y)
+                       (ea-for-df-desc y)))
+             (inst fcomd
+                   (if (sc-is y double-stack)
+                       (ea-for-df-stack y)
+                       (ea-for-df-desc y))))))
       (inst fnstsw)                     ; status word to ax
       (inst and ah-tn #x45)             ; C3 C2 C0
       (inst cmp ah-tn #x01)))))
+
+(define-vop (quiet<double-float <double-float)
+  (:args (x :scs (double-reg))
+         (y :scs (double-reg)))
+  (:translate quiet<)
+  (:variant t))
+(define-vop (quiet<single-float <single-float)
+  (:args (x :scs (single-reg))
+         (y :scs (single-reg)))
+  (:translate quiet<)
+  (:variant t))
 
 #+long-float
 (define-vop (<long-float)
@@ -1335,7 +1376,6 @@
   (:arg-types long-float long-float)
   (:temporary (:sc word-reg :offset eax-offset :from :eval) temp)
   (:conditional :e)
-  (:policy :fast-safe)
   (:note "inline float comparison")
   (:ignore temp)
   (:generator 3
@@ -1369,7 +1409,6 @@
   (:temporary (:sc single-reg :offset fr0-offset :from :eval) fr0)
   (:temporary (:sc word-reg :offset eax-offset :from :eval) temp)
   (:conditional :e)
-  (:policy :fast-safe)
   (:note "inline float comparison")
   (:ignore temp)
   (:generator 3
@@ -1418,7 +1457,6 @@
   (:temporary (:sc double-reg :offset fr0-offset :from :eval) fr0)
   (:temporary (:sc word-reg :offset eax-offset :from :eval) temp)
   (:conditional :e)
-  (:policy :fast-safe)
   (:note "inline float comparison")
   (:ignore temp)
   (:generator 3
@@ -1467,7 +1505,6 @@
   (:arg-types long-float long-float)
   (:temporary (:sc word-reg :offset eax-offset :from :eval) temp)
   (:conditional :e)
-  (:policy :fast-safe)
   (:note "inline float comparison")
   (:ignore temp)
   (:generator 3
@@ -1500,7 +1537,6 @@
   (:conditional :e)
   (:info y)
   (:variant-vars code)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:save-p :compute-only)
   (:note "inline float comparison")
@@ -1524,12 +1560,12 @@
 (define-vop (=0/single-float float-test)
   (:translate =)
   (:args (x :scs (single-reg)))
-  (:arg-types single-float (:constant (single-float $0f0 $0f0)))
+  (:arg-types single-float (:constant (single-float 0f0 0f0)))
   (:variant #x40))
 (define-vop (=0/double-float float-test)
   (:translate =)
   (:args (x :scs (double-reg)))
-  (:arg-types double-float (:constant (double-float $0d0 $0d0)))
+  (:arg-types double-float (:constant (double-float 0d0 0d0)))
   (:variant #x40))
 #+long-float
 (define-vop (=0/long-float float-test)
@@ -1541,12 +1577,12 @@
 (define-vop (<0/single-float float-test)
   (:translate <)
   (:args (x :scs (single-reg)))
-  (:arg-types single-float (:constant (single-float $0f0 $0f0)))
+  (:arg-types single-float (:constant (single-float 0f0 0f0)))
   (:variant #x01))
 (define-vop (<0/double-float float-test)
   (:translate <)
   (:args (x :scs (double-reg)))
-  (:arg-types double-float (:constant (double-float $0d0 $0d0)))
+  (:arg-types double-float (:constant (double-float 0d0 0d0)))
   (:variant #x01))
 #+long-float
 (define-vop (<0/long-float float-test)
@@ -1558,12 +1594,12 @@
 (define-vop (>0/single-float float-test)
   (:translate >)
   (:args (x :scs (single-reg)))
-  (:arg-types single-float (:constant (single-float $0f0 $0f0)))
+  (:arg-types single-float (:constant (single-float 0f0 0f0)))
   (:variant #x00))
 (define-vop (>0/double-float float-test)
   (:translate >)
   (:args (x :scs (double-reg)))
-  (:arg-types double-float (:constant (double-float $0d0 $0d0)))
+  (:arg-types double-float (:constant (double-float 0d0 0d0)))
   (:variant #x00))
 #+long-float
 (define-vop (>0/long-float float-test)
@@ -1587,7 +1623,6 @@
                 (:results (y :scs (,to-sc)))
                 (:arg-types signed-num)
                 (:result-types ,to-type)
-                (:policy :fast-safe)
                 (:note "inline float coercion")
                 (:translate ,translate)
                 (:vop-var vop)
@@ -1614,7 +1649,6 @@
                 (:results (y :scs (,to-sc)))
                 (:arg-types unsigned-num)
                 (:result-types ,to-type)
-                (:policy :fast-safe)
                 (:note "inline float coercion")
                 (:translate ,translate)
                 (:vop-var vop)
@@ -1640,7 +1674,6 @@
                (:results (y :scs (,to-sc)))
                (:arg-types ,from-type)
                (:result-types ,to-type)
-               (:policy :fast-safe)
                (:note "inline float coercion")
                (:translate ,translate)
                (:vop-var vop)
@@ -1699,7 +1732,6 @@
                (:arg-types ,from-type)
                (:result-types signed-num)
                (:translate ,trans)
-               (:policy :fast-safe)
                (:note "inline float truncate")
                (:vop-var vop)
                (:save-p :compute-only)
@@ -1747,7 +1779,6 @@
                (:arg-types ,from-type)
                (:result-types unsigned-num)
                (:translate ,trans)
-               (:policy :fast-safe)
                (:note "inline float truncate")
                (:vop-var vop)
                (:save-p :compute-only)
@@ -1793,7 +1824,6 @@
   (:arg-types signed-num)
   (:result-types single-float)
   (:translate make-single-float)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 4
     (sc-case res
@@ -1814,22 +1844,6 @@
            (with-empty-tn@fp-top(res)
               (inst fld bits))))))))
 
-(define-vop (make-single-float-c)
-  (:results (res :scs (single-reg single-stack)))
-  (:arg-types (:constant (signed-byte 32)))
-  (:result-types single-float)
-  (:info bits)
-  (:translate make-single-float)
-  (:policy :fast-safe)
-  (:vop-var vop)
-  (:generator 2
-    (sc-case res
-      (single-stack
-       (inst mov res bits))
-      (single-reg
-       (with-empty-tn@fp-top (res)
-         (inst fld (register-inline-constant :dword bits)))))))
-
 (define-vop (make-double-float)
   (:args (hi-bits :scs (signed-reg))
          (lo-bits :scs (unsigned-reg)))
@@ -1838,7 +1852,6 @@
   (:arg-types signed-num unsigned-num)
   (:result-types double-float)
   (:translate make-double-float)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 2
     (let ((offset (tn-offset temp)))
@@ -1847,19 +1860,6 @@
       (with-empty-tn@fp-top(res)
         (inst fldd (make-ea :dword :base ebp-tn
                             :disp (frame-byte-offset (1+ offset))))))))
-
-(define-vop (make-double-float-c)
-  (:results (res :scs (double-reg)))
-  (:arg-types (:constant (signed-byte 32)) (:constant (unsigned-byte 32)))
-  (:result-types double-float)
-  (:info hi lo)
-  (:translate make-double-float)
-  (:policy :fast-safe)
-  (:vop-var vop)
-  (:generator 1
-    (with-empty-tn@fp-top(res)
-      (inst fldd (register-inline-constant
-                  :double-float-bits (logior (ash hi 32) lo))))))
 
 #+long-float
 (define-vop (make-long-float)
@@ -1871,7 +1871,6 @@
   (:arg-types signed-num unsigned-num unsigned-num)
   (:result-types long-float)
   (:translate make-long-float)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 3
     (let ((offset (tn-offset temp)))
@@ -1890,7 +1889,6 @@
   (:arg-types single-float)
   (:result-types signed-num)
   (:translate single-float-bits)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 4
     (sc-case bits
@@ -1920,7 +1918,6 @@
   (:arg-types double-float)
   (:result-types signed-num)
   (:translate double-float-high-bits)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 5
      (sc-case float
@@ -1944,7 +1941,6 @@
   (:arg-types double-float)
   (:result-types unsigned-num)
   (:translate double-float-low-bits)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 5
      (sc-case float
@@ -1969,7 +1965,6 @@
   (:arg-types long-float)
   (:result-types signed-num)
   (:translate long-float-exp-bits)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 5
      (sc-case float
@@ -1999,7 +1994,6 @@
   (:arg-types long-float)
   (:result-types unsigned-num)
   (:translate long-float-high-bits)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 5
      (sc-case float
@@ -2024,7 +2018,6 @@
   (:arg-types long-float)
   (:result-types unsigned-num)
   (:translate long-float-low-bits)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 5
      (sc-case float
@@ -2055,7 +2048,6 @@
   (:results (res :scs (unsigned-reg)))
   (:result-types unsigned-num)
   (:translate floating-point-modes)
-  (:policy :fast-safe)
   (:temporary (:sc unsigned-reg :offset eax-offset :target res
                    :to :result) eax)
   (:generator 8
@@ -2077,7 +2069,6 @@
   (:arg-types unsigned-num)
   (:result-types unsigned-num)
   (:translate (setf floating-point-modes))
-  (:policy :fast-safe)
   (:temporary (:sc unsigned-reg :offset eax-offset
                    :from :eval :to :result) eax)
   (:generator 3
@@ -2093,2040 +2084,50 @@
    (inst add esp-tn npx-env-size)       ; Pop stack.
    (move res new)))
 
-#-long-float
-(progn
-
-;;; Let's use some of the 80387 special functions.
-;;;
-;;; These defs will not take effect unless code/irrat.lisp is modified
-;;; to remove the inlined alien routine def.
-
-(macrolet ((frob (func trans op)
-             `(define-vop (,func)
-               (:args (x :scs (double-reg) :target fr0))
-               (:temporary (:sc double-reg :offset fr0-offset
-                                :from :argument :to :result) fr0)
-               (:ignore fr0)
-               (:results (y :scs (double-reg)))
-               (:arg-types double-float)
-               (:result-types double-float)
-               (:translate ,trans)
-               (:policy :fast-safe)
-               (:note "inline NPX function")
-               (:vop-var vop)
-               (:save-p :compute-only)
-               (:node-var node)
-               (:generator 5
-                (note-this-location vop :internal-error)
-                (unless (zerop (tn-offset x))
-                  (inst fxch x)         ; x to top of stack
-                  (unless (location= x y)
-                    (inst fst x)))      ; maybe save it
-                (inst ,op)              ; clobber st0
-                (cond ((zerop (tn-offset y))
-                       (maybe-fp-wait node))
-                      (t
-                       (inst fst y)))))))
-
-  ;; Quick versions of fsin and fcos that require the argument to be
-  ;; within range 2^63.
-  (frob fsin-quick %sin-quick fsin)
-  (frob fcos-quick %cos-quick fcos)
-  (frob fsqrt %sqrt fsqrt))
-
-;;; Quick version of ftan that requires the argument to be within
-;;; range 2^63.
-(define-vop (ftan-quick)
-  (:translate %tan-quick)
+(define-vop (fsqrt)
   (:args (x :scs (double-reg) :target fr0))
-  (:temporary (:sc double-reg :offset fr0-offset
-                   :from :argument :to :result) fr0)
-  (:temporary (:sc double-reg :offset fr1-offset
-                   :from :argument :to :result) fr1)
+  (:temporary (:sc double-reg :offset fr0-offset :from :argument :to :result) fr0)
+  (:ignore fr0)
   (:results (y :scs (double-reg)))
   (:arg-types double-float)
   (:result-types double-float)
-  (:policy :fast-safe)
-  (:note "inline tan function")
+  (:translate %sqrt)
+  (:note "inline npx function")
   (:vop-var vop)
   (:save-p :compute-only)
+  (:node-var node)
   (:generator 5
     (note-this-location vop :internal-error)
-    (case (tn-offset x)
-       (0
-        (inst fstp fr1))
-       (1
-        (inst fstp fr0))
-       (t
-        (inst fstp fr0)
-        (inst fstp fr0)
-        (inst fldd (make-random-tn :kind :normal
-                                   :sc (sc-or-lose 'double-reg)
-                                   :offset (- (tn-offset x) 2)))))
-    (inst fptan)
-    ;; Result is in fr1
-    (case (tn-offset y)
-       (0
-        (inst fxch fr1))
-       (1)
-       (t
-        (inst fxch fr1)
-        (inst fstd y)))))
+    (unless (zerop (tn-offset x))
+      (inst fxch x)
+      (unless (location= x y) (inst fst x)))
+    (inst fsqrt)
+    (cond ((zerop (tn-offset y))
+           (maybe-fp-wait node))
+          (t (inst fst y)))))
 
-;;; KLUDGE: these versions of fsin, fcos, and ftan simply load a 0.0
-;;; result if the argument is out of range 2^63 and would thus be
-;;; hopelessly inaccurate.
-(macrolet ((frob (func trans op)
-             `(define-vop (,func)
-                (:translate ,trans)
-                (:args (x :scs (double-reg) :target fr0))
-                (:temporary (:sc double-reg :offset fr0-offset
-                                 :from :argument :to :result) fr0)
-                ;; FIXME: make that an arbitrary location and
-                ;; FXCH only when range reduction needed
-                (:temporary (:sc double-reg :offset fr1-offset
-                                 :from :argument :to :result) fr1)
-                (:temporary (:sc unsigned-reg :offset eax-offset
-                             :from :argument :to :result) eax)
-                (:results (y :scs (double-reg)))
-                (:arg-types double-float)
-                (:result-types double-float)
-                (:policy :fast-safe)
-                (:note "inline sin/cos function")
-                (:vop-var vop)
-                (:save-p :compute-only)
-                (:ignore eax)
-                (:generator 5
-                  (let ((DONE (gen-label))
-                        (REDUCE (gen-label))
-                        (REDUCE-LOOP (gen-label)))
-                    (note-this-location vop :internal-error)
-                    (unless (zerop (tn-offset x))
-                      (inst fxch x)          ; x to top of stack
-                      (unless (location= x y)
-                        (inst fst x))) ; maybe save it
-                    (inst ,op)
-                    (inst fnstsw)                  ; status word to ax
-                    (inst and ah-tn #x04)          ; C2
-                    (inst jmp :nz REDUCE)
-                    (emit-label DONE)
-                    (unless (zerop (tn-offset y))
-                      (inst fstd y))
-                    (assemble (:elsewhere)
-                      (emit-label REDUCE)
-                      ;; Else x was out of range so reduce it; ST0 is unchanged.
-                      (with-empty-tn@fp-top (fr1)
-                        (inst fldpi)
-                        (inst fadd fr0))
-                      (emit-label REDUCE-LOOP)
-                      (inst fprem1)
-                      (inst fnstsw)
-                      (inst and ah-tn #x04)
-                      (inst jmp :nz REDUCE-LOOP)
-                      (inst ,op)
-                      (inst jmp DONE)))))))
-          (frob fsin  %sin fsin)
-          (frob fcos  %cos fcos))
-
-(define-vop (ftan)
-  (:translate %tan)
-  (:args (x :scs (double-reg) :target fr0))
-  (:temporary (:sc double-reg :offset fr0-offset
-                   :from :argument :to :result) fr0)
-  (:temporary (:sc double-reg :offset fr1-offset
-                   :from :argument :to :result) fr1)
-  (:temporary (:sc unsigned-reg :offset eax-offset
-                   :from :argument :to :result) eax)
-  (:results (y :scs (double-reg)))
-  (:arg-types double-float)
-  (:result-types double-float)
-  (:ignore eax)
-  (:policy :fast-safe)
-  (:note "inline tan function")
+(define-vop (fsqrtf)
+  (:args (x :scs (single-reg) :target fr0))
+  (:temporary (:sc single-reg :offset fr0-offset :from :argument :to :result) fr0)
+  (:ignore fr0)
+  (:results (y :scs (single-reg)))
+  (:arg-types single-float)
+  (:result-types single-float)
+  (:translate %sqrtf)
+  (:note "inline npx function")
   (:vop-var vop)
   (:save-p :compute-only)
-  (:ignore eax)
+  (:node-var node)
   (:generator 5
     (note-this-location vop :internal-error)
-    (case (tn-offset x)
-       (0
-        (inst fstp fr1))
-       (1
-        (inst fstp fr0))
-       (t
-        (inst fstp fr0)
-        (inst fstp fr0)
-        (inst fldd (make-random-tn :kind :normal
-                                   :sc (sc-or-lose 'double-reg)
-                                   :offset (- (tn-offset x) 2)))))
-    (inst fptan)
-    (let ((REDUCE (gen-label))
-          (REDUCE-LOOP (gen-label)))
-      (inst fnstsw)                        ; status word to ax
-      (inst and ah-tn #x04)                ; C2
-      (inst jmp :nz REDUCE)
-      (assemble (:elsewhere)
-        (emit-label REDUCE)
-        ;; Else x was out of range so reduce it; ST0 is unchanged.
-        (with-empty-tn@fp-top (fr1)
-          (inst fldpi)
-          (inst fadd fr0))
-        (emit-label REDUCE-LOOP)
-        (inst fprem1)
-        (inst fnstsw)
-        (inst and ah-tn #x04)
-        (inst jmp :nz REDUCE-LOOP)
-        (inst fptan)
-        (inst jmp DONE)))
-    DONE
-    ;; Result is in fr1
-    (case (tn-offset y)
-       (0
-        (inst fxch fr1))
-       (1)
-       (t
-        (inst fxch fr1)
-        (inst fstd y)))))
+    (unless (zerop (tn-offset x))
+      (inst fxch x)
+      (unless (location= x y) (inst fst x)))
+    (inst fsqrt)
+    (cond ((zerop (tn-offset y))
+           (maybe-fp-wait node))
+          (t (inst fst y)))))
 
-;;; %exp that handles the following special cases: exp(+Inf) is +Inf;
-;;; exp(-Inf) is 0; exp(NaN) is NaN.
-(define-vop (fexp)
-  (:translate %exp)
-  (:args (x :scs (double-reg) :target fr0))
-  (:temporary (:sc word-reg :offset eax-offset :from :eval :to :result) temp)
-  (:temporary (:sc double-reg :offset fr0-offset
-                   :from :argument :to :result) fr0)
-  (:temporary (:sc double-reg :offset fr1-offset
-                   :from :argument :to :result) fr1)
-  (:temporary (:sc double-reg :offset fr2-offset
-                   :from :argument :to :result) fr2)
-  (:results (y :scs (double-reg)))
-  (:arg-types double-float)
-  (:result-types double-float)
-  (:policy :fast-safe)
-  (:note "inline exp function")
-  (:vop-var vop)
-  (:save-p :compute-only)
-  (:ignore temp)
-  (:generator 5
-     (note-this-location vop :internal-error)
-     (unless (zerop (tn-offset x))
-       (inst fxch x)            ; x to top of stack
-       (unless (location= x y)
-         (inst fst x))) ; maybe save it
-     ;; Check for Inf or NaN
-     (inst fxam)
-     (inst fnstsw)
-     (inst sahf)
-     (inst jmp :nc NOINFNAN)        ; Neither Inf or NaN.
-     (inst jmp :np NOINFNAN)        ; NaN gives NaN? Continue.
-     (inst and ah-tn #x02)            ; Test sign of Inf.
-     (inst jmp :z DONE)          ; +Inf gives +Inf.
-     (inst fstp fr0)                ; -Inf gives 0
-     (inst fldz)
-     (inst jmp DONE)
-     NOINFNAN
-     (inst fstp fr1)
-     (inst fldl2e)
-     (inst fmul fr1)
-     ;; Now fr0=x log2(e)
-     (inst fst fr1)
-     (inst frndint)
-     (inst fst fr2)
-     (inst fsubp-sti fr1)
-     (inst f2xm1)
-     (inst fld1)
-     (inst faddp-sti fr1)
-     (inst fscale)
-     (inst fld fr0)
-     DONE
-     (unless (zerop (tn-offset y))
-             (inst fstd y))))
-
-;;; Expm1 = exp(x) - 1.
-;;; Handles the following special cases:
-;;;   expm1(+Inf) is +Inf; expm1(-Inf) is -1.0; expm1(NaN) is NaN.
-(define-vop (fexpm1)
-  (:translate %expm1)
-  (:args (x :scs (double-reg) :target fr0))
-  (:temporary (:sc word-reg :offset eax-offset :from :eval :to :result) temp)
-  (:temporary (:sc double-reg :offset fr0-offset
-                   :from :argument :to :result) fr0)
-  (:temporary (:sc double-reg :offset fr1-offset
-                   :from :argument :to :result) fr1)
-  (:temporary (:sc double-reg :offset fr2-offset
-                   :from :argument :to :result) fr2)
-  (:results (y :scs (double-reg)))
-  (:arg-types double-float)
-  (:result-types double-float)
-  (:policy :fast-safe)
-  (:note "inline expm1 function")
-  (:vop-var vop)
-  (:save-p :compute-only)
-  (:ignore temp)
-  (:generator 5
-     (note-this-location vop :internal-error)
-     (unless (zerop (tn-offset x))
-       (inst fxch x)            ; x to top of stack
-       (unless (location= x y)
-         (inst fst x))) ; maybe save it
-     ;; Check for Inf or NaN
-     (inst fxam)
-     (inst fnstsw)
-     (inst sahf)
-     (inst jmp :nc NOINFNAN)        ; Neither Inf or NaN.
-     (inst jmp :np NOINFNAN)        ; NaN gives NaN? Continue.
-     (inst and ah-tn #x02)            ; Test sign of Inf.
-     (inst jmp :z DONE)          ; +Inf gives +Inf.
-     (inst fstp fr0)                ; -Inf gives -1.0
-     (inst fld1)
-     (inst fchs)
-     (inst jmp DONE)
-     NOINFNAN
-     ;; Free two stack slots leaving the argument on top.
-     (inst fstp fr2)
-     (inst fstp fr0)
-     (inst fldl2e)
-     (inst fmul fr1)    ; Now fr0 = x log2(e)
-     (inst fst fr1)
-     (inst frndint)
-     (inst fsub-sti fr1)
-     (inst fxch fr1)
-     (inst f2xm1)
-     (inst fscale)
-     (inst fxch fr1)
-     (inst fld1)
-     (inst fscale)
-     (inst fstp fr1)
-     (inst fld1)
-     (inst fsub fr1)
-     (inst fsubr fr2)
-     DONE
-     (unless (zerop (tn-offset y))
-       (inst fstd y))))
-
-(define-vop (flog)
-  (:translate %log)
-  (:args (x :scs (double-reg double-stack descriptor-reg) :target fr0))
-  (:temporary (:sc double-reg :offset fr0-offset
-                   :from :argument :to :result) fr0)
-  (:temporary (:sc double-reg :offset fr1-offset
-                   :from :argument :to :result) fr1)
-  (:results (y :scs (double-reg)))
-  (:arg-types double-float)
-  (:result-types double-float)
-  (:policy :fast-safe)
-  (:note "inline log function")
-  (:vop-var vop)
-  (:save-p :compute-only)
-  (:generator 5
-     (note-this-location vop :internal-error)
-     (sc-case x
-        (double-reg
-         (case (tn-offset x)
-            (0
-             ;; x is in fr0
-             (inst fstp fr1)
-             (inst fldln2)
-             (inst fxch fr1))
-            (1
-             ;; x is in fr1
-             (inst fstp fr0)
-             (inst fldln2)
-             (inst fxch fr1))
-            (t
-             ;; x is in a FP reg, not fr0 or fr1
-             (inst fstp fr0)
-             (inst fstp fr0)
-             (inst fldln2)
-             (inst fldd (make-random-tn :kind :normal
-                                        :sc (sc-or-lose 'double-reg)
-                                        :offset (1- (tn-offset x))))))
-         (inst fyl2x))
-        ((double-stack descriptor-reg)
-         (inst fstp fr0)
-         (inst fstp fr0)
-         (inst fldln2)
-         (if (sc-is x double-stack)
-             (inst fldd (ea-for-df-stack x))
-             (inst fldd (ea-for-df-desc x)))
-         (inst fyl2x)))
-     (inst fld fr0)
-     (case (tn-offset y)
-       ((0 1))
-       (t (inst fstd y)))))
-
-(define-vop (flog10)
-  (:translate %log10)
-  (:args (x :scs (double-reg double-stack descriptor-reg) :target fr0))
-  (:temporary (:sc double-reg :offset fr0-offset
-                   :from :argument :to :result) fr0)
-  (:temporary (:sc double-reg :offset fr1-offset
-                   :from :argument :to :result) fr1)
-  (:results (y :scs (double-reg)))
-  (:arg-types double-float)
-  (:result-types double-float)
-  (:policy :fast-safe)
-  (:note "inline log10 function")
-  (:vop-var vop)
-  (:save-p :compute-only)
-  (:generator 5
-     (note-this-location vop :internal-error)
-     (sc-case x
-        (double-reg
-         (case (tn-offset x)
-            (0
-             ;; x is in fr0
-             (inst fstp fr1)
-             (inst fldlg2)
-             (inst fxch fr1))
-            (1
-             ;; x is in fr1
-             (inst fstp fr0)
-             (inst fldlg2)
-             (inst fxch fr1))
-            (t
-             ;; x is in a FP reg, not fr0 or fr1
-             (inst fstp fr0)
-             (inst fstp fr0)
-             (inst fldlg2)
-             (inst fldd (make-random-tn :kind :normal
-                                        :sc (sc-or-lose 'double-reg)
-                                        :offset (1- (tn-offset x))))))
-         (inst fyl2x))
-        ((double-stack descriptor-reg)
-         (inst fstp fr0)
-         (inst fstp fr0)
-         (inst fldlg2)
-         (if (sc-is x double-stack)
-             (inst fldd (ea-for-df-stack x))
-             (inst fldd (ea-for-df-desc x)))
-         (inst fyl2x)))
-     (inst fld fr0)
-     (case (tn-offset y)
-       ((0 1))
-       (t (inst fstd y)))))
-
-(define-vop (flog2)
-  (:translate %log2)
-  (:args (x :scs (double-reg double-stack descriptor-reg) :target fr0))
-  (:temporary (:sc double-reg :offset fr0-offset
-                   :from :argument :to :result) fr0)
-  (:temporary (:sc double-reg :offset fr1-offset
-                   :from :argument :to :result) fr1)
-  (:results (y :scs (double-reg)))
-  (:arg-types double-float)
-  (:result-types double-float)
-  (:policy :fast-safe)
-  (:note "inline log2 function")
-  (:vop-var vop)
-  (:save-p :compute-only)
-  (:generator 5
-     (note-this-location vop :internal-error)
-     (sc-case x
-        (double-reg
-         (case (tn-offset x)
-            (0
-             ;; x is in fr0
-             (inst fstp fr1)
-             (inst fld1)
-             (inst fxch fr1))
-            (1
-             ;; x is in fr1
-             (inst fstp fr0)
-             (inst fld1)
-             (inst fxch fr1))
-            (t
-             ;; x is in a FP reg, not fr0 or fr1
-             (inst fstp fr0)
-             (inst fstp fr0)
-             (inst fld1)
-             (inst fldd (make-random-tn :kind :normal
-                                        :sc (sc-or-lose 'double-reg)
-                                        :offset (1- (tn-offset x))))))
-         (inst fyl2x))
-        ((double-stack descriptor-reg)
-         (inst fstp fr0)
-         (inst fstp fr0)
-         (inst fld1)
-         (if (sc-is x double-stack)
-             (inst fldd (ea-for-df-stack x))
-             (inst fldd (ea-for-df-desc x)))
-         (inst fyl2x)))
-     (inst fld fr0)
-     (case (tn-offset y)
-       ((0 1))
-       (t (inst fstd y)))))
-
-(define-vop (fpow)
-  (:translate %pow)
-  (:args (x :scs (double-reg double-stack descriptor-reg) :target fr0)
-         (y :scs (double-reg double-stack descriptor-reg) :target fr1))
-  (:temporary (:sc double-reg :offset fr0-offset
-                   :from (:argument 0) :to :result) fr0)
-  (:temporary (:sc double-reg :offset fr1-offset
-                   :from (:argument 1) :to :result) fr1)
-  (:temporary (:sc double-reg :offset fr2-offset
-                   :from :load :to :result) fr2)
-  (:results (r :scs (double-reg)))
-  (:arg-types double-float double-float)
-  (:result-types double-float)
-  (:policy :fast-safe)
-  (:note "inline pow function")
-  (:vop-var vop)
-  (:save-p :compute-only)
-  (:generator 5
-     (note-this-location vop :internal-error)
-     ;; Setup x in fr0 and y in fr1
-     (cond
-      ;; x in fr0; y in fr1
-      ((and (sc-is x double-reg) (zerop (tn-offset x))
-            (sc-is y double-reg) (= 1 (tn-offset y))))
-      ;; y in fr1; x not in fr0
-      ((and (sc-is y double-reg) (= 1 (tn-offset y)))
-       ;; Load x to fr0
-       (sc-case x
-          (double-reg
-           (copy-fp-reg-to-fr0 x))
-          (double-stack
-           (inst fstp fr0)
-           (inst fldd (ea-for-df-stack x)))
-          (descriptor-reg
-           (inst fstp fr0)
-           (inst fldd (ea-for-df-desc x)))))
-      ;; x in fr0; y not in fr1
-      ((and (sc-is x double-reg) (zerop (tn-offset x)))
-       (inst fxch fr1)
-       ;; Now load y to fr0
-       (sc-case y
-          (double-reg
-           (copy-fp-reg-to-fr0 y))
-          (double-stack
-           (inst fstp fr0)
-           (inst fldd (ea-for-df-stack y)))
-          (descriptor-reg
-           (inst fstp fr0)
-           (inst fldd (ea-for-df-desc y))))
-       (inst fxch fr1))
-      ;; x in fr1; y not in fr1
-      ((and (sc-is x double-reg) (= 1 (tn-offset x)))
-       ;; Load y to fr0
-       (sc-case y
-          (double-reg
-           (copy-fp-reg-to-fr0 y))
-          (double-stack
-           (inst fstp fr0)
-           (inst fldd (ea-for-df-stack y)))
-          (descriptor-reg
-           (inst fstp fr0)
-           (inst fldd (ea-for-df-desc y))))
-       (inst fxch fr1))
-      ;; y in fr0;
-      ((and (sc-is y double-reg) (zerop (tn-offset y)))
-       (inst fxch fr1)
-       ;; Now load x to fr0
-       (sc-case x
-          (double-reg
-           (copy-fp-reg-to-fr0 x))
-          (double-stack
-           (inst fstp fr0)
-           (inst fldd (ea-for-df-stack x)))
-          (descriptor-reg
-           (inst fstp fr0)
-           (inst fldd (ea-for-df-desc x)))))
-      ;; Neither x or y are in either fr0 or fr1
-      (t
-       ;; Load y then x
-       (inst fstp fr0)
-       (inst fstp fr0)
-       (sc-case y
-          (double-reg
-           (inst fldd (make-random-tn :kind :normal
-                                      :sc (sc-or-lose 'double-reg)
-                                      :offset (- (tn-offset y) 2))))
-          (double-stack
-           (inst fldd (ea-for-df-stack y)))
-          (descriptor-reg
-           (inst fldd (ea-for-df-desc y))))
-       ;; Load x to fr0
-       (sc-case x
-          (double-reg
-           (inst fldd (make-random-tn :kind :normal
-                                      :sc (sc-or-lose 'double-reg)
-                                      :offset (1- (tn-offset x)))))
-          (double-stack
-           (inst fldd (ea-for-df-stack x)))
-          (descriptor-reg
-           (inst fldd (ea-for-df-desc x))))))
-
-     ;; Now have x at fr0; and y at fr1
-     (inst fyl2x)
-     ;; Now fr0=y log2(x)
-     (inst fld fr0)
-     (inst frndint)
-     (inst fst fr2)
-     (inst fsubp-sti fr1)
-     (inst f2xm1)
-     (inst fld1)
-     (inst faddp-sti fr1)
-     (inst fscale)
-     (inst fld fr0)
-     (case (tn-offset r)
-       ((0 1))
-       (t (inst fstd r)))))
-
-(define-vop (fscalen)
-  (:translate %scalbn)
-  (:args (x :scs (double-reg double-stack descriptor-reg)
-            :to (:argument 2) :target fr0)
-         (y :scs (signed-stack signed-reg) :target temp))
-  (:temporary (:sc double-reg :offset fr0-offset
-               :from (:argument 2) :to :result) fr0)
-  (:temporary (:sc double-reg :offset fr1-offset :from :eval :to :result) fr1)
-  (:temporary (:sc signed-stack :from (:argument 1) :to :result) temp)
-  (:results (r :scs (double-reg)))
-  (:arg-types double-float signed-num)
-  (:result-types double-float)
-  (:policy :fast-safe)
-  (:note "inline scalbn function")
-  (:generator 5
-     ;; Setup x in fr0 and y in fr1
-     (sc-case x
-       (double-reg
-        (case (tn-offset x)
-          (0
-           (inst fstp fr1)
-           (sc-case y
-             (signed-reg
-              (inst mov temp y)
-              (inst fild temp))
-             (signed-stack
-              (inst fild y)))
-           (inst fxch fr1))
-          (1
-           (inst fstp fr0)
-           (sc-case y
-             (signed-reg
-              (inst mov temp y)
-              (inst fild temp))
-             (signed-stack
-              (inst fild y)))
-           (inst fxch fr1))
-          (t
-           (inst fstp fr0)
-           (inst fstp fr0)
-           (sc-case y
-             (signed-reg
-              (inst mov temp y)
-              (inst fild temp))
-             (signed-stack
-              (inst fild y)))
-           (inst fld (make-random-tn :kind :normal
-                                     :sc (sc-or-lose 'double-reg)
-                                     :offset (1- (tn-offset x)))))))
-       ((double-stack descriptor-reg)
-        (inst fstp fr0)
-        (inst fstp fr0)
-        (sc-case y
-          (signed-reg
-           (inst mov temp y)
-           (inst fild temp))
-          (signed-stack
-           (inst fild y)))
-        (if (sc-is x double-stack)
-            (inst fldd (ea-for-df-stack x))
-            (inst fldd (ea-for-df-desc x)))))
-     (inst fscale)
-     (unless (zerop (tn-offset r))
-       (inst fstd r))))
-
-(define-vop (fscale)
-  (:translate %scalb)
-  (:args (x :scs (double-reg double-stack descriptor-reg) :target fr0)
-         (y :scs (double-reg double-stack descriptor-reg) :target fr1))
-  (:temporary (:sc double-reg :offset fr0-offset
-                   :from (:argument 0) :to :result) fr0)
-  (:temporary (:sc double-reg :offset fr1-offset
-                   :from (:argument 1) :to :result) fr1)
-  (:results (r :scs (double-reg)))
-  (:arg-types double-float double-float)
-  (:result-types double-float)
-  (:policy :fast-safe)
-  (:note "inline scalb function")
-  (:vop-var vop)
-  (:save-p :compute-only)
-  (:generator 5
-     (note-this-location vop :internal-error)
-     ;; Setup x in fr0 and y in fr1
-     (cond
-      ;; x in fr0; y in fr1
-      ((and (sc-is x double-reg) (zerop (tn-offset x))
-            (sc-is y double-reg) (= 1 (tn-offset y))))
-      ;; y in fr1; x not in fr0
-      ((and (sc-is y double-reg) (= 1 (tn-offset y)))
-       ;; Load x to fr0
-       (sc-case x
-          (double-reg
-           (copy-fp-reg-to-fr0 x))
-          (double-stack
-           (inst fstp fr0)
-           (inst fldd (ea-for-df-stack x)))
-          (descriptor-reg
-           (inst fstp fr0)
-           (inst fldd (ea-for-df-desc x)))))
-      ;; x in fr0; y not in fr1
-      ((and (sc-is x double-reg) (zerop (tn-offset x)))
-       (inst fxch fr1)
-       ;; Now load y to fr0
-       (sc-case y
-          (double-reg
-           (copy-fp-reg-to-fr0 y))
-          (double-stack
-           (inst fstp fr0)
-           (inst fldd (ea-for-df-stack y)))
-          (descriptor-reg
-           (inst fstp fr0)
-           (inst fldd (ea-for-df-desc y))))
-       (inst fxch fr1))
-      ;; x in fr1; y not in fr1
-      ((and (sc-is x double-reg) (= 1 (tn-offset x)))
-       ;; Load y to fr0
-       (sc-case y
-          (double-reg
-           (copy-fp-reg-to-fr0 y))
-          (double-stack
-           (inst fstp fr0)
-           (inst fldd (ea-for-df-stack y)))
-          (descriptor-reg
-           (inst fstp fr0)
-           (inst fldd (ea-for-df-desc y))))
-       (inst fxch fr1))
-      ;; y in fr0;
-      ((and (sc-is y double-reg) (zerop (tn-offset y)))
-       (inst fxch fr1)
-       ;; Now load x to fr0
-       (sc-case x
-          (double-reg
-           (copy-fp-reg-to-fr0 x))
-          (double-stack
-           (inst fstp fr0)
-           (inst fldd (ea-for-df-stack x)))
-          (descriptor-reg
-           (inst fstp fr0)
-           (inst fldd (ea-for-df-desc x)))))
-      ;; Neither x or y are in either fr0 or fr1
-      (t
-       ;; Load y then x
-       (inst fstp fr0)
-       (inst fstp fr0)
-       (sc-case y
-          (double-reg
-           (inst fldd (make-random-tn :kind :normal
-                                      :sc (sc-or-lose 'double-reg)
-                                      :offset (- (tn-offset y) 2))))
-          (double-stack
-           (inst fldd (ea-for-df-stack y)))
-          (descriptor-reg
-           (inst fldd (ea-for-df-desc y))))
-       ;; Load x to fr0
-       (sc-case x
-          (double-reg
-           (inst fldd (make-random-tn :kind :normal
-                                      :sc (sc-or-lose 'double-reg)
-                                      :offset (1- (tn-offset x)))))
-          (double-stack
-           (inst fldd (ea-for-df-stack x)))
-          (descriptor-reg
-           (inst fldd (ea-for-df-desc x))))))
-
-     ;; Now have x at fr0; and y at fr1
-     (inst fscale)
-     (unless (zerop (tn-offset r))
-             (inst fstd r))))
-
-(define-vop (flog1p)
-  (:translate %log1p)
-  (:args (x :scs (double-reg) :to :result))
-  (:temporary (:sc double-reg :offset fr0-offset
-                   :from :argument :to :result) fr0)
-  (:temporary (:sc double-reg :offset fr1-offset
-                   :from :argument :to :result) fr1)
-  (:temporary (:sc word-reg :offset eax-offset :from :eval) temp)
-  (:results (y :scs (double-reg)))
-  (:arg-types double-float)
-  (:result-types double-float)
-  (:policy :fast-safe)
-  (:note "inline log1p function")
-  (:ignore temp)
-  (:generator 5
-     ;; x is in a FP reg, not fr0, fr1.
-     (inst fstp fr0)
-     (inst fstp fr0)
-     (inst fldd (make-random-tn :kind :normal
-                                :sc (sc-or-lose 'double-reg)
-                                :offset (- (tn-offset x) 2)))
-     ;; Check the range
-     (inst push #x3e947ae1)     ; Constant 0.29
-     (inst fabs)
-     (inst fld (make-ea :dword :base esp-tn))
-     (inst fcompp)
-     (inst add esp-tn 4)
-     (inst fnstsw)                      ; status word to ax
-     (inst and ah-tn #x45)
-     (inst jmp :z WITHIN-RANGE)
-     ;; Out of range for fyl2xp1.
-     (inst fld1)
-     (inst faddd (make-random-tn :kind :normal
-                                 :sc (sc-or-lose 'double-reg)
-                                 :offset (- (tn-offset x) 1)))
-     (inst fldln2)
-     (inst fxch fr1)
-     (inst fyl2x)
-     (inst jmp DONE)
-
-     WITHIN-RANGE
-     (inst fldln2)
-     (inst fldd (make-random-tn :kind :normal
-                                :sc (sc-or-lose 'double-reg)
-                                :offset (- (tn-offset x) 1)))
-     (inst fyl2xp1)
-     DONE
-     (inst fld fr0)
-     (case (tn-offset y)
-       ((0 1))
-       (t (inst fstd y)))))
-
-;;; The Pentium has a less restricted implementation of the fyl2xp1
-;;; instruction and a range check can be avoided.
-(define-vop (flog1p-pentium)
-  (:translate %log1p)
-  (:args (x :scs (double-reg double-stack descriptor-reg) :target fr0))
-  (:temporary (:sc double-reg :offset fr0-offset
-                   :from :argument :to :result) fr0)
-  (:temporary (:sc double-reg :offset fr1-offset
-                   :from :argument :to :result) fr1)
-  (:results (y :scs (double-reg)))
-  (:arg-types double-float)
-  (:result-types double-float)
-  (:policy :fast-safe)
-  (:guard (member :pentium-style-fyl2xp1 *backend-subfeatures*))
-  (:note "inline log1p with limited x range function")
-  (:vop-var vop)
-  (:save-p :compute-only)
-  (:generator 4
-     (note-this-location vop :internal-error)
-     (sc-case x
-        (double-reg
-         (case (tn-offset x)
-            (0
-             ;; x is in fr0
-             (inst fstp fr1)
-             (inst fldln2)
-             (inst fxch fr1))
-            (1
-             ;; x is in fr1
-             (inst fstp fr0)
-             (inst fldln2)
-             (inst fxch fr1))
-            (t
-             ;; x is in a FP reg, not fr0 or fr1
-             (inst fstp fr0)
-             (inst fstp fr0)
-             (inst fldln2)
-             (inst fldd (make-random-tn :kind :normal
-                                        :sc (sc-or-lose 'double-reg)
-                                        :offset (1- (tn-offset x)))))))
-        ((double-stack descriptor-reg)
-         (inst fstp fr0)
-         (inst fstp fr0)
-         (inst fldln2)
-         (if (sc-is x double-stack)
-             (inst fldd (ea-for-df-stack x))
-           (inst fldd (ea-for-df-desc x)))))
-     (inst fyl2xp1)
-     (inst fld fr0)
-     (case (tn-offset y)
-       ((0 1))
-       (t (inst fstd y)))))
-
-(define-vop (flogb)
-  (:translate %logb)
-  (:args (x :scs (double-reg double-stack descriptor-reg) :target fr0))
-  (:temporary (:sc double-reg :offset fr0-offset
-                   :from :argument :to :result) fr0)
-  (:temporary (:sc double-reg :offset fr1-offset
-                   :from :argument :to :result) fr1)
-  (:results (y :scs (double-reg)))
-  (:arg-types double-float)
-  (:result-types double-float)
-  (:policy :fast-safe)
-  (:note "inline logb function")
-  (:vop-var vop)
-  (:save-p :compute-only)
-  (:generator 5
-     (note-this-location vop :internal-error)
-     (sc-case x
-        (double-reg
-         (case (tn-offset x)
-            (0
-             ;; x is in fr0
-             (inst fstp fr1))
-            (1
-             ;; x is in fr1
-             (inst fstp fr0))
-            (t
-             ;; x is in a FP reg, not fr0 or fr1
-             (inst fstp fr0)
-             (inst fstp fr0)
-             (inst fldd (make-random-tn :kind :normal
-                                        :sc (sc-or-lose 'double-reg)
-                                        :offset (- (tn-offset x) 2))))))
-        ((double-stack descriptor-reg)
-         (inst fstp fr0)
-         (inst fstp fr0)
-         (if (sc-is x double-stack)
-             (inst fldd (ea-for-df-stack x))
-           (inst fldd (ea-for-df-desc x)))))
-     (inst fxtract)
-     (case (tn-offset y)
-       (0
-        (inst fxch fr1))
-       (1)
-       (t (inst fxch fr1)
-          (inst fstd y)))))
-
-(define-vop (fatan)
-  (:translate %atan)
-  (:args (x :scs (double-reg double-stack descriptor-reg) :target fr0))
-  (:temporary (:sc double-reg :offset fr0-offset
-                   :from (:argument 0) :to :result) fr0)
-  (:temporary (:sc double-reg :offset fr1-offset
-                   :from (:argument 0) :to :result) fr1)
-  (:results (r :scs (double-reg)))
-  (:arg-types double-float)
-  (:result-types double-float)
-  (:policy :fast-safe)
-  (:note "inline atan function")
-  (:vop-var vop)
-  (:save-p :compute-only)
-  (:generator 5
-     (note-this-location vop :internal-error)
-     ;; Setup x in fr1 and 1.0 in fr0
-     (cond
-      ;; x in fr0
-      ((and (sc-is x double-reg) (zerop (tn-offset x)))
-       (inst fstp fr1))
-      ;; x in fr1
-      ((and (sc-is x double-reg) (= 1 (tn-offset x)))
-       (inst fstp fr0))
-      ;; x not in fr0 or fr1
-      (t
-       ;; Load x then 1.0
-       (inst fstp fr0)
-       (inst fstp fr0)
-       (sc-case x
-          (double-reg
-           (inst fldd (make-random-tn :kind :normal
-                                      :sc (sc-or-lose 'double-reg)
-                                      :offset (- (tn-offset x) 2))))
-          (double-stack
-           (inst fldd (ea-for-df-stack x)))
-          (descriptor-reg
-           (inst fldd (ea-for-df-desc x))))))
-     (inst fld1)
-     ;; Now have x at fr1; and 1.0 at fr0
-     (inst fpatan)
-     (inst fld fr0)
-     (case (tn-offset r)
-       ((0 1))
-       (t (inst fstd r)))))
-
-(define-vop (fatan2)
-  (:translate %atan2)
-  (:args (x :scs (double-reg double-stack descriptor-reg) :target fr1)
-         (y :scs (double-reg double-stack descriptor-reg) :target fr0))
-  (:temporary (:sc double-reg :offset fr0-offset
-                   :from (:argument 1) :to :result) fr0)
-  (:temporary (:sc double-reg :offset fr1-offset
-                   :from (:argument 0) :to :result) fr1)
-  (:results (r :scs (double-reg)))
-  (:arg-types double-float double-float)
-  (:result-types double-float)
-  (:policy :fast-safe)
-  (:note "inline atan2 function")
-  (:vop-var vop)
-  (:save-p :compute-only)
-  (:generator 5
-     (note-this-location vop :internal-error)
-     ;; Setup x in fr1 and y in fr0
-     (cond
-      ;; y in fr0; x in fr1
-      ((and (sc-is y double-reg) (zerop (tn-offset y))
-            (sc-is x double-reg) (= 1 (tn-offset x))))
-      ;; x in fr1; y not in fr0
-      ((and (sc-is x double-reg) (= 1 (tn-offset x)))
-       ;; Load y to fr0
-       (sc-case y
-          (double-reg
-           (copy-fp-reg-to-fr0 y))
-          (double-stack
-           (inst fstp fr0)
-           (inst fldd (ea-for-df-stack y)))
-          (descriptor-reg
-           (inst fstp fr0)
-           (inst fldd (ea-for-df-desc y)))))
-      ((and (sc-is x double-reg) (zerop (tn-offset x))
-            (sc-is y double-reg) (zerop (tn-offset x)))
-       ;; copy x to fr1
-       (inst fst fr1))
-      ;; y in fr0; x not in fr1
-      ((and (sc-is y double-reg) (zerop (tn-offset y)))
-       (inst fxch fr1)
-       ;; Now load x to fr0
-       (sc-case x
-          (double-reg
-           (copy-fp-reg-to-fr0 x))
-          (double-stack
-           (inst fstp fr0)
-           (inst fldd (ea-for-df-stack x)))
-          (descriptor-reg
-           (inst fstp fr0)
-           (inst fldd (ea-for-df-desc x))))
-       (inst fxch fr1))
-      ;; y in fr1; x not in fr1
-      ((and (sc-is y double-reg) (= 1 (tn-offset y)))
-       ;; Load x to fr0
-       (sc-case x
-          (double-reg
-           (copy-fp-reg-to-fr0 x))
-          (double-stack
-           (inst fstp fr0)
-           (inst fldd (ea-for-df-stack x)))
-          (descriptor-reg
-           (inst fstp fr0)
-           (inst fldd (ea-for-df-desc x))))
-       (inst fxch fr1))
-      ;; x in fr0;
-      ((and (sc-is x double-reg) (zerop (tn-offset x)))
-       (inst fxch fr1)
-       ;; Now load y to fr0
-       (sc-case y
-          (double-reg
-           (copy-fp-reg-to-fr0 y))
-          (double-stack
-           (inst fstp fr0)
-           (inst fldd (ea-for-df-stack y)))
-          (descriptor-reg
-           (inst fstp fr0)
-           (inst fldd (ea-for-df-desc y)))))
-      ;; Neither y or x are in either fr0 or fr1
-      (t
-       ;; Load x then y
-       (inst fstp fr0)
-       (inst fstp fr0)
-       (sc-case x
-          (double-reg
-           (inst fldd (make-random-tn :kind :normal
-                                      :sc (sc-or-lose 'double-reg)
-                                      :offset (- (tn-offset x) 2))))
-          (double-stack
-           (inst fldd (ea-for-df-stack x)))
-          (descriptor-reg
-           (inst fldd (ea-for-df-desc x))))
-       ;; Load y to fr0
-       (sc-case y
-          (double-reg
-           (inst fldd (make-random-tn :kind :normal
-                                      :sc (sc-or-lose 'double-reg)
-                                      :offset (1- (tn-offset y)))))
-          (double-stack
-           (inst fldd (ea-for-df-stack y)))
-          (descriptor-reg
-           (inst fldd (ea-for-df-desc y))))))
-
-     ;; Now have y at fr0; and x at fr1
-     (inst fpatan)
-     (inst fld fr0)
-     (case (tn-offset r)
-       ((0 1))
-       (t (inst fstd r)))))
-) ; PROGN #-LONG-FLOAT
-
-#+long-float
-(progn
-
-;;; Lets use some of the 80387 special functions.
-;;;
-;;; These defs will not take effect unless code/irrat.lisp is modified
-;;; to remove the inlined alien routine def.
-
-(macrolet ((frob (func trans op)
-             `(define-vop (,func)
-               (:args (x :scs (long-reg) :target fr0))
-               (:temporary (:sc long-reg :offset fr0-offset
-                                :from :argument :to :result) fr0)
-               (:ignore fr0)
-               (:results (y :scs (long-reg)))
-               (:arg-types long-float)
-               (:result-types long-float)
-               (:translate ,trans)
-               (:policy :fast-safe)
-               (:note "inline NPX function")
-               (:vop-var vop)
-               (:save-p :compute-only)
-               (:node-var node)
-               (:generator 5
-                (note-this-location vop :internal-error)
-                (unless (zerop (tn-offset x))
-                  (inst fxch x)         ; x to top of stack
-                  (unless (location= x y)
-                    (inst fst x)))      ; maybe save it
-                (inst ,op)              ; clobber st0
-                (cond ((zerop (tn-offset y))
-                       (maybe-fp-wait node))
-                      (t
-                       (inst fst y)))))))
-
-  ;; Quick versions of FSIN and FCOS that require the argument to be
-  ;; within range 2^63.
-  (frob fsin-quick %sin-quick fsin)
-  (frob fcos-quick %cos-quick fcos)
-  (frob fsqrt %sqrt fsqrt))
-
-;;; Quick version of ftan that requires the argument to be within
-;;; range 2^63.
-(define-vop (ftan-quick)
-  (:translate %tan-quick)
-  (:args (x :scs (long-reg) :target fr0))
-  (:temporary (:sc long-reg :offset fr0-offset
-                   :from :argument :to :result) fr0)
-  (:temporary (:sc long-reg :offset fr1-offset
-                   :from :argument :to :result) fr1)
-  (:results (y :scs (long-reg)))
-  (:arg-types long-float)
-  (:result-types long-float)
-  (:policy :fast-safe)
-  (:note "inline tan function")
-  (:vop-var vop)
-  (:save-p :compute-only)
-  (:generator 5
-    (note-this-location vop :internal-error)
-    (case (tn-offset x)
-       (0
-        (inst fstp fr1))
-       (1
-        (inst fstp fr0))
-       (t
-        (inst fstp fr0)
-        (inst fstp fr0)
-        (inst fldd (make-random-tn :kind :normal
-                                   :sc (sc-or-lose 'double-reg)
-                                   :offset (- (tn-offset x) 2)))))
-    (inst fptan)
-    ;; Result is in fr1
-    (case (tn-offset y)
-       (0
-        (inst fxch fr1))
-       (1)
-       (t
-        (inst fxch fr1)
-        (inst fstd y)))))
-
-;;; These versions of fsin, fcos, and ftan simply load a 0.0 result if
-;;; the argument is out of range 2^63 and would thus be hopelessly
-;;; inaccurate.
-(macrolet ((frob (func trans op)
-             `(define-vop (,func)
-                (:translate ,trans)
-                (:args (x :scs (long-reg) :target fr0))
-                (:temporary (:sc long-reg :offset fr0-offset
-                                 :from :argument :to :result) fr0)
-                (:temporary (:sc unsigned-reg :offset eax-offset
-                             :from :argument :to :result) eax)
-                (:results (y :scs (long-reg)))
-                (:arg-types long-float)
-                (:result-types long-float)
-                (:policy :fast-safe)
-                (:note "inline sin/cos function")
-                (:vop-var vop)
-                (:save-p :compute-only)
-                (:ignore eax)
-                (:generator 5
-                  (note-this-location vop :internal-error)
-                  (unless (zerop (tn-offset x))
-                          (inst fxch x)          ; x to top of stack
-                          (unless (location= x y)
-                                  (inst fst x))) ; maybe save it
-                  (inst ,op)
-                  (inst fnstsw)                  ; status word to ax
-                  (inst and ah-tn #x04)          ; C2
-                  (inst jmp :z DONE)
-                  ;; Else x was out of range so reduce it; ST0 is unchanged.
-                  (inst fstp fr0)               ; Load 0.0
-                  (inst fldz)
-                  DONE
-                  (unless (zerop (tn-offset y))
-                          (inst fstd y))))))
-          (frob fsin  %sin fsin)
-          (frob fcos  %cos fcos))
-
-(define-vop (ftan)
-  (:translate %tan)
-  (:args (x :scs (long-reg) :target fr0))
-  (:temporary (:sc long-reg :offset fr0-offset
-                   :from :argument :to :result) fr0)
-  (:temporary (:sc long-reg :offset fr1-offset
-                   :from :argument :to :result) fr1)
-  (:temporary (:sc unsigned-reg :offset eax-offset
-                   :from :argument :to :result) eax)
-  (:results (y :scs (long-reg)))
-  (:arg-types long-float)
-  (:result-types long-float)
-  (:ignore eax)
-  (:policy :fast-safe)
-  (:note "inline tan function")
-  (:vop-var vop)
-  (:save-p :compute-only)
-  (:ignore eax)
-  (:generator 5
-    (note-this-location vop :internal-error)
-    (case (tn-offset x)
-       (0
-        (inst fstp fr1))
-       (1
-        (inst fstp fr0))
-       (t
-        (inst fstp fr0)
-        (inst fstp fr0)
-        (inst fldd (make-random-tn :kind :normal
-                                   :sc (sc-or-lose 'double-reg)
-                                   :offset (- (tn-offset x) 2)))))
-    (inst fptan)
-    (inst fnstsw)                        ; status word to ax
-    (inst and ah-tn #x04)                ; C2
-    (inst jmp :z DONE)
-    ;; Else x was out of range so reduce it; ST0 is unchanged.
-    (inst fldz)                  ; Load 0.0
-    (inst fxch fr1)
-    DONE
-    ;; Result is in fr1
-    (case (tn-offset y)
-       (0
-        (inst fxch fr1))
-       (1)
-       (t
-        (inst fxch fr1)
-        (inst fstd y)))))
-
-;;; Modified exp that handles the following special cases:
-;;; exp(+Inf) is +Inf; exp(-Inf) is 0; exp(NaN) is NaN.
-(define-vop (fexp)
-  (:translate %exp)
-  (:args (x :scs (long-reg) :target fr0))
-  (:temporary (:sc word-reg :offset eax-offset :from :eval :to :result) temp)
-  (:temporary (:sc long-reg :offset fr0-offset
-                   :from :argument :to :result) fr0)
-  (:temporary (:sc long-reg :offset fr1-offset
-                   :from :argument :to :result) fr1)
-  (:temporary (:sc long-reg :offset fr2-offset
-                   :from :argument :to :result) fr2)
-  (:results (y :scs (long-reg)))
-  (:arg-types long-float)
-  (:result-types long-float)
-  (:policy :fast-safe)
-  (:note "inline exp function")
-  (:vop-var vop)
-  (:save-p :compute-only)
-  (:ignore temp)
-  (:generator 5
-     (note-this-location vop :internal-error)
-     (unless (zerop (tn-offset x))
-             (inst fxch x)              ; x to top of stack
-             (unless (location= x y)
-                     (inst fst x)))     ; maybe save it
-     ;; Check for Inf or NaN
-     (inst fxam)
-     (inst fnstsw)
-     (inst sahf)
-     (inst jmp :nc NOINFNAN)        ; Neither Inf or NaN.
-     (inst jmp :np NOINFNAN)        ; NaN gives NaN? Continue.
-     (inst and ah-tn #x02)            ; Test sign of Inf.
-     (inst jmp :z DONE)          ; +Inf gives +Inf.
-     (inst fstp fr0)                ; -Inf gives 0
-     (inst fldz)
-     (inst jmp DONE)
-     NOINFNAN
-     (inst fstp fr1)
-     (inst fldl2e)
-     (inst fmul fr1)
-     ;; Now fr0=x log2(e)
-     (inst fst fr1)
-     (inst frndint)
-     (inst fst fr2)
-     (inst fsubp-sti fr1)
-     (inst f2xm1)
-     (inst fld1)
-     (inst faddp-sti fr1)
-     (inst fscale)
-     (inst fld fr0)
-     DONE
-     (unless (zerop (tn-offset y))
-             (inst fstd y))))
-
-;;; Expm1 = exp(x) - 1.
-;;; Handles the following special cases:
-;;;   expm1(+Inf) is +Inf; expm1(-Inf) is -1.0; expm1(NaN) is NaN.
-(define-vop (fexpm1)
-  (:translate %expm1)
-  (:args (x :scs (long-reg) :target fr0))
-  (:temporary (:sc word-reg :offset eax-offset :from :eval :to :result) temp)
-  (:temporary (:sc long-reg :offset fr0-offset
-                   :from :argument :to :result) fr0)
-  (:temporary (:sc long-reg :offset fr1-offset
-                   :from :argument :to :result) fr1)
-  (:temporary (:sc long-reg :offset fr2-offset
-                   :from :argument :to :result) fr2)
-  (:results (y :scs (long-reg)))
-  (:arg-types long-float)
-  (:result-types long-float)
-  (:policy :fast-safe)
-  (:note "inline expm1 function")
-  (:vop-var vop)
-  (:save-p :compute-only)
-  (:ignore temp)
-  (:generator 5
-     (note-this-location vop :internal-error)
-     (unless (zerop (tn-offset x))
-       (inst fxch x)            ; x to top of stack
-       (unless (location= x y)
-         (inst fst x))) ; maybe save it
-     ;; Check for Inf or NaN
-     (inst fxam)
-     (inst fnstsw)
-     (inst sahf)
-     (inst jmp :nc NOINFNAN)        ; Neither Inf or NaN.
-     (inst jmp :np NOINFNAN)        ; NaN gives NaN? Continue.
-     (inst and ah-tn #x02)            ; Test sign of Inf.
-     (inst jmp :z DONE)          ; +Inf gives +Inf.
-     (inst fstp fr0)                ; -Inf gives -1.0
-     (inst fld1)
-     (inst fchs)
-     (inst jmp DONE)
-     NOINFNAN
-     ;; Free two stack slots leaving the argument on top.
-     (inst fstp fr2)
-     (inst fstp fr0)
-     (inst fldl2e)
-     (inst fmul fr1)    ; Now fr0 = x log2(e)
-     (inst fst fr1)
-     (inst frndint)
-     (inst fsub-sti fr1)
-     (inst fxch fr1)
-     (inst f2xm1)
-     (inst fscale)
-     (inst fxch fr1)
-     (inst fld1)
-     (inst fscale)
-     (inst fstp fr1)
-     (inst fld1)
-     (inst fsub fr1)
-     (inst fsubr fr2)
-     DONE
-     (unless (zerop (tn-offset y))
-       (inst fstd y))))
-
-(define-vop (flog)
-  (:translate %log)
-  (:args (x :scs (long-reg long-stack descriptor-reg) :target fr0))
-  (:temporary (:sc long-reg :offset fr0-offset
-                   :from :argument :to :result) fr0)
-  (:temporary (:sc long-reg :offset fr1-offset
-                   :from :argument :to :result) fr1)
-  (:results (y :scs (long-reg)))
-  (:arg-types long-float)
-  (:result-types long-float)
-  (:policy :fast-safe)
-  (:note "inline log function")
-  (:vop-var vop)
-  (:save-p :compute-only)
-  (:generator 5
-     (note-this-location vop :internal-error)
-     (sc-case x
-        (long-reg
-         (case (tn-offset x)
-            (0
-             ;; x is in fr0
-             (inst fstp fr1)
-             (inst fldln2)
-             (inst fxch fr1))
-            (1
-             ;; x is in fr1
-             (inst fstp fr0)
-             (inst fldln2)
-             (inst fxch fr1))
-            (t
-             ;; x is in a FP reg, not fr0 or fr1
-             (inst fstp fr0)
-             (inst fstp fr0)
-             (inst fldln2)
-             (inst fldd (make-random-tn :kind :normal
-                                        :sc (sc-or-lose 'double-reg)
-                                        :offset (1- (tn-offset x))))))
-         (inst fyl2x))
-        ((long-stack descriptor-reg)
-         (inst fstp fr0)
-         (inst fstp fr0)
-         (inst fldln2)
-         (if (sc-is x long-stack)
-             (inst fldl (ea-for-lf-stack x))
-             (inst fldl (ea-for-lf-desc x)))
-         (inst fyl2x)))
-     (inst fld fr0)
-     (case (tn-offset y)
-       ((0 1))
-       (t (inst fstd y)))))
-
-(define-vop (flog10)
-  (:translate %log10)
-  (:args (x :scs (long-reg long-stack descriptor-reg) :target fr0))
-  (:temporary (:sc long-reg :offset fr0-offset
-                   :from :argument :to :result) fr0)
-  (:temporary (:sc long-reg :offset fr1-offset
-                   :from :argument :to :result) fr1)
-  (:results (y :scs (long-reg)))
-  (:arg-types long-float)
-  (:result-types long-float)
-  (:policy :fast-safe)
-  (:note "inline log10 function")
-  (:vop-var vop)
-  (:save-p :compute-only)
-  (:generator 5
-     (note-this-location vop :internal-error)
-     (sc-case x
-        (long-reg
-         (case (tn-offset x)
-            (0
-             ;; x is in fr0
-             (inst fstp fr1)
-             (inst fldlg2)
-             (inst fxch fr1))
-            (1
-             ;; x is in fr1
-             (inst fstp fr0)
-             (inst fldlg2)
-             (inst fxch fr1))
-            (t
-             ;; x is in a FP reg, not fr0 or fr1
-             (inst fstp fr0)
-             (inst fstp fr0)
-             (inst fldlg2)
-             (inst fldd (make-random-tn :kind :normal
-                                        :sc (sc-or-lose 'double-reg)
-                                        :offset (1- (tn-offset x))))))
-         (inst fyl2x))
-        ((long-stack descriptor-reg)
-         (inst fstp fr0)
-         (inst fstp fr0)
-         (inst fldlg2)
-         (if (sc-is x long-stack)
-             (inst fldl (ea-for-lf-stack x))
-             (inst fldl (ea-for-lf-desc x)))
-         (inst fyl2x)))
-     (inst fld fr0)
-     (case (tn-offset y)
-       ((0 1))
-       (t (inst fstd y)))))
-
-(define-vop (fpow)
-  (:translate %pow)
-  (:args (x :scs (long-reg long-stack descriptor-reg) :target fr0)
-         (y :scs (long-reg long-stack descriptor-reg) :target fr1))
-  (:temporary (:sc long-reg :offset fr0-offset
-                   :from (:argument 0) :to :result) fr0)
-  (:temporary (:sc long-reg :offset fr1-offset
-                   :from (:argument 1) :to :result) fr1)
-  (:temporary (:sc long-reg :offset fr2-offset
-                   :from :load :to :result) fr2)
-  (:results (r :scs (long-reg)))
-  (:arg-types long-float long-float)
-  (:result-types long-float)
-  (:policy :fast-safe)
-  (:note "inline pow function")
-  (:vop-var vop)
-  (:save-p :compute-only)
-  (:generator 5
-     (note-this-location vop :internal-error)
-     ;; Setup x in fr0 and y in fr1
-     (cond
-      ;; x in fr0; y in fr1
-      ((and (sc-is x long-reg) (zerop (tn-offset x))
-            (sc-is y long-reg) (= 1 (tn-offset y))))
-      ;; y in fr1; x not in fr0
-      ((and (sc-is y long-reg) (= 1 (tn-offset y)))
-       ;; Load x to fr0
-       (sc-case x
-          (long-reg
-           (copy-fp-reg-to-fr0 x))
-          (long-stack
-           (inst fstp fr0)
-           (inst fldl (ea-for-lf-stack x)))
-          (descriptor-reg
-           (inst fstp fr0)
-           (inst fldl (ea-for-lf-desc x)))))
-      ;; x in fr0; y not in fr1
-      ((and (sc-is x long-reg) (zerop (tn-offset x)))
-       (inst fxch fr1)
-       ;; Now load y to fr0
-       (sc-case y
-          (long-reg
-           (copy-fp-reg-to-fr0 y))
-          (long-stack
-           (inst fstp fr0)
-           (inst fldl (ea-for-lf-stack y)))
-          (descriptor-reg
-           (inst fstp fr0)
-           (inst fldl (ea-for-lf-desc y))))
-       (inst fxch fr1))
-      ;; x in fr1; y not in fr1
-      ((and (sc-is x long-reg) (= 1 (tn-offset x)))
-       ;; Load y to fr0
-       (sc-case y
-          (long-reg
-           (copy-fp-reg-to-fr0 y))
-          (long-stack
-           (inst fstp fr0)
-           (inst fldl (ea-for-lf-stack y)))
-          (descriptor-reg
-           (inst fstp fr0)
-           (inst fldl (ea-for-lf-desc y))))
-       (inst fxch fr1))
-      ;; y in fr0;
-      ((and (sc-is y long-reg) (zerop (tn-offset y)))
-       (inst fxch fr1)
-       ;; Now load x to fr0
-       (sc-case x
-          (long-reg
-           (copy-fp-reg-to-fr0 x))
-          (long-stack
-           (inst fstp fr0)
-           (inst fldl (ea-for-lf-stack x)))
-          (descriptor-reg
-           (inst fstp fr0)
-           (inst fldl (ea-for-lf-desc x)))))
-      ;; Neither x or y are in either fr0 or fr1
-      (t
-       ;; Load y then x
-       (inst fstp fr0)
-       (inst fstp fr0)
-       (sc-case y
-          (long-reg
-           (inst fldd (make-random-tn :kind :normal
-                                      :sc (sc-or-lose 'double-reg)
-                                      :offset (- (tn-offset y) 2))))
-          (long-stack
-           (inst fldl (ea-for-lf-stack y)))
-          (descriptor-reg
-           (inst fldl (ea-for-lf-desc y))))
-       ;; Load x to fr0
-       (sc-case x
-          (long-reg
-           (inst fldd (make-random-tn :kind :normal
-                                      :sc (sc-or-lose 'double-reg)
-                                      :offset (1- (tn-offset x)))))
-          (long-stack
-           (inst fldl (ea-for-lf-stack x)))
-          (descriptor-reg
-           (inst fldl (ea-for-lf-desc x))))))
-
-     ;; Now have x at fr0; and y at fr1
-     (inst fyl2x)
-     ;; Now fr0=y log2(x)
-     (inst fld fr0)
-     (inst frndint)
-     (inst fst fr2)
-     (inst fsubp-sti fr1)
-     (inst f2xm1)
-     (inst fld1)
-     (inst faddp-sti fr1)
-     (inst fscale)
-     (inst fld fr0)
-     (case (tn-offset r)
-       ((0 1))
-       (t (inst fstd r)))))
-
-(define-vop (fscalen)
-  (:translate %scalbn)
-  (:args (x :scs (long-reg long-stack descriptor-reg) :target fr0)
-         (y :scs (signed-stack signed-reg) :target temp))
-  (:temporary (:sc long-reg :offset fr0-offset
-                   :from (:argument 0) :to :result) fr0)
-  (:temporary (:sc long-reg :offset fr1-offset :from :eval :to :result) fr1)
-  (:temporary (:sc signed-stack :from (:argument 1) :to :result) temp)
-  (:results (r :scs (long-reg)))
-  (:arg-types long-float signed-num)
-  (:result-types long-float)
-  (:policy :fast-safe)
-  (:note "inline scalbn function")
-  (:generator 5
-     ;; Setup x in fr0 and y in fr1
-     (sc-case x
-       (long-reg
-        (case (tn-offset x)
-          (0
-           (inst fstp fr1)
-           (sc-case y
-             (signed-reg
-              (inst mov temp y)
-              (inst fild temp))
-             (signed-stack
-              (inst fild y)))
-           (inst fxch fr1))
-          (1
-           (inst fstp fr0)
-           (sc-case y
-             (signed-reg
-              (inst mov temp y)
-              (inst fild temp))
-             (signed-stack
-              (inst fild y)))
-           (inst fxch fr1))
-          (t
-           (inst fstp fr0)
-           (inst fstp fr0)
-           (sc-case y
-             (signed-reg
-              (inst mov temp y)
-              (inst fild temp))
-             (signed-stack
-              (inst fild y)))
-           (inst fld (make-random-tn :kind :normal
-                                     :sc (sc-or-lose 'double-reg)
-                                     :offset (1- (tn-offset x)))))))
-       ((long-stack descriptor-reg)
-        (inst fstp fr0)
-        (inst fstp fr0)
-        (sc-case y
-          (signed-reg
-           (inst mov temp y)
-           (inst fild temp))
-          (signed-stack
-           (inst fild y)))
-        (if (sc-is x long-stack)
-            (inst fldl (ea-for-lf-stack x))
-            (inst fldl (ea-for-lf-desc x)))))
-     (inst fscale)
-     (unless (zerop (tn-offset r))
-       (inst fstd r))))
-
-(define-vop (fscale)
-  (:translate %scalb)
-  (:args (x :scs (long-reg long-stack descriptor-reg) :target fr0)
-         (y :scs (long-reg long-stack descriptor-reg) :target fr1))
-  (:temporary (:sc long-reg :offset fr0-offset
-                   :from (:argument 0) :to :result) fr0)
-  (:temporary (:sc long-reg :offset fr1-offset
-                   :from (:argument 1) :to :result) fr1)
-  (:results (r :scs (long-reg)))
-  (:arg-types long-float long-float)
-  (:result-types long-float)
-  (:policy :fast-safe)
-  (:note "inline scalb function")
-  (:vop-var vop)
-  (:save-p :compute-only)
-  (:generator 5
-     (note-this-location vop :internal-error)
-     ;; Setup x in fr0 and y in fr1
-     (cond
-      ;; x in fr0; y in fr1
-      ((and (sc-is x long-reg) (zerop (tn-offset x))
-            (sc-is y long-reg) (= 1 (tn-offset y))))
-      ;; y in fr1; x not in fr0
-      ((and (sc-is y long-reg) (= 1 (tn-offset y)))
-       ;; Load x to fr0
-       (sc-case x
-          (long-reg
-           (copy-fp-reg-to-fr0 x))
-          (long-stack
-           (inst fstp fr0)
-           (inst fldl (ea-for-lf-stack x)))
-          (descriptor-reg
-           (inst fstp fr0)
-           (inst fldl (ea-for-lf-desc x)))))
-      ;; x in fr0; y not in fr1
-      ((and (sc-is x long-reg) (zerop (tn-offset x)))
-       (inst fxch fr1)
-       ;; Now load y to fr0
-       (sc-case y
-          (long-reg
-           (copy-fp-reg-to-fr0 y))
-          (long-stack
-           (inst fstp fr0)
-           (inst fldl (ea-for-lf-stack y)))
-          (descriptor-reg
-           (inst fstp fr0)
-           (inst fldl (ea-for-lf-desc y))))
-       (inst fxch fr1))
-      ;; x in fr1; y not in fr1
-      ((and (sc-is x long-reg) (= 1 (tn-offset x)))
-       ;; Load y to fr0
-       (sc-case y
-          (long-reg
-           (copy-fp-reg-to-fr0 y))
-          (long-stack
-           (inst fstp fr0)
-           (inst fldl (ea-for-lf-stack y)))
-          (descriptor-reg
-           (inst fstp fr0)
-           (inst fldl (ea-for-lf-desc y))))
-       (inst fxch fr1))
-      ;; y in fr0;
-      ((and (sc-is y long-reg) (zerop (tn-offset y)))
-       (inst fxch fr1)
-       ;; Now load x to fr0
-       (sc-case x
-          (long-reg
-           (copy-fp-reg-to-fr0 x))
-          (long-stack
-           (inst fstp fr0)
-           (inst fldl (ea-for-lf-stack x)))
-          (descriptor-reg
-           (inst fstp fr0)
-           (inst fldl (ea-for-lf-desc x)))))
-      ;; Neither x or y are in either fr0 or fr1
-      (t
-       ;; Load y then x
-       (inst fstp fr0)
-       (inst fstp fr0)
-       (sc-case y
-          (long-reg
-           (inst fldd (make-random-tn :kind :normal
-                                      :sc (sc-or-lose 'double-reg)
-                                      :offset (- (tn-offset y) 2))))
-          (long-stack
-           (inst fldl (ea-for-lf-stack y)))
-          (descriptor-reg
-           (inst fldl (ea-for-lf-desc y))))
-       ;; Load x to fr0
-       (sc-case x
-          (long-reg
-           (inst fldd (make-random-tn :kind :normal
-                                      :sc (sc-or-lose 'double-reg)
-                                      :offset (1- (tn-offset x)))))
-          (long-stack
-           (inst fldl (ea-for-lf-stack x)))
-          (descriptor-reg
-           (inst fldl (ea-for-lf-desc x))))))
-
-     ;; Now have x at fr0; and y at fr1
-     (inst fscale)
-     (unless (zerop (tn-offset r))
-             (inst fstd r))))
-
-(define-vop (flog1p)
-  (:translate %log1p)
-  (:args (x :scs (long-reg) :to :result))
-  (:temporary (:sc long-reg :offset fr0-offset
-                   :from :argument :to :result) fr0)
-  (:temporary (:sc long-reg :offset fr1-offset
-                   :from :argument :to :result) fr1)
-  (:temporary (:sc word-reg :offset eax-offset :from :eval) temp)
-  (:results (y :scs (long-reg)))
-  (:arg-types long-float)
-  (:result-types long-float)
-  (:policy :fast-safe)
-  ;; FIXME 1: This appears to be the second DEFINE-VOP of FLOG1P.
-  ;;   Perhaps this is OK because of the #+LONG-FLOAT wrapped around
-  ;;   an enormous PROGN above. Still, it would be probably be good to
-  ;;   add some code to warn about redefining VOPs.
-  (:note "inline log1p function")
-  (:ignore temp)
-  (:generator 5
-     ;; x is in a FP reg, not fr0, fr1.
-     (inst fstp fr0)
-     (inst fstp fr0)
-     (inst fldd (make-random-tn :kind :normal
-                                :sc (sc-or-lose 'double-reg)
-                                :offset (- (tn-offset x) 2)))
-     ;; Check the range
-     (inst push #x3e947ae1)     ; Constant 0.29
-     (inst fabs)
-     (inst fld (make-ea :dword :base esp-tn))
-     (inst fcompp)
-     (inst add esp-tn 4)
-     (inst fnstsw)                      ; status word to ax
-     (inst and ah-tn #x45)
-     (inst jmp :z WITHIN-RANGE)
-     ;; Out of range for fyl2xp1.
-     (inst fld1)
-     (inst faddd (make-random-tn :kind :normal
-                                 :sc (sc-or-lose 'double-reg)
-                                 :offset (- (tn-offset x) 1)))
-     (inst fldln2)
-     (inst fxch fr1)
-     (inst fyl2x)
-     (inst jmp DONE)
-
-     WITHIN-RANGE
-     (inst fldln2)
-     (inst fldd (make-random-tn :kind :normal
-                                :sc (sc-or-lose 'double-reg)
-                                :offset (- (tn-offset x) 1)))
-     (inst fyl2xp1)
-     DONE
-     (inst fld fr0)
-     (case (tn-offset y)
-       ((0 1))
-       (t (inst fstd y)))))
-
-;;; The Pentium has a less restricted implementation of the fyl2xp1
-;;; instruction and a range check can be avoided.
-(define-vop (flog1p-pentium)
-  (:translate %log1p)
-  (:args (x :scs (long-reg long-stack descriptor-reg) :target fr0))
-  (:temporary (:sc long-reg :offset fr0-offset
-                   :from :argument :to :result) fr0)
-  (:temporary (:sc long-reg :offset fr1-offset
-                   :from :argument :to :result) fr1)
-  (:results (y :scs (long-reg)))
-  (:arg-types long-float)
-  (:result-types long-float)
-  (:policy :fast-safe)
-  (:guard (member :pentium-style-fyl2xp1 *backend-subfeatures*))
-  (:note "inline log1p function")
-  (:generator 5
-     (sc-case x
-        (long-reg
-         (case (tn-offset x)
-            (0
-             ;; x is in fr0
-             (inst fstp fr1)
-             (inst fldln2)
-             (inst fxch fr1))
-            (1
-             ;; x is in fr1
-             (inst fstp fr0)
-             (inst fldln2)
-             (inst fxch fr1))
-            (t
-             ;; x is in a FP reg, not fr0 or fr1
-             (inst fstp fr0)
-             (inst fstp fr0)
-             (inst fldln2)
-             (inst fldd (make-random-tn :kind :normal
-                                        :sc (sc-or-lose 'double-reg)
-                                        :offset (1- (tn-offset x)))))))
-        ((long-stack descriptor-reg)
-         (inst fstp fr0)
-         (inst fstp fr0)
-         (inst fldln2)
-         (if (sc-is x long-stack)
-             (inst fldl (ea-for-lf-stack x))
-           (inst fldl (ea-for-lf-desc x)))))
-     (inst fyl2xp1)
-     (inst fld fr0)
-     (case (tn-offset y)
-       ((0 1))
-       (t (inst fstd y)))))
-
-(define-vop (flogb)
-  (:translate %logb)
-  (:args (x :scs (long-reg long-stack descriptor-reg) :target fr0))
-  (:temporary (:sc long-reg :offset fr0-offset
-                   :from :argument :to :result) fr0)
-  (:temporary (:sc long-reg :offset fr1-offset
-                   :from :argument :to :result) fr1)
-  (:results (y :scs (long-reg)))
-  (:arg-types long-float)
-  (:result-types long-float)
-  (:policy :fast-safe)
-  (:note "inline logb function")
-  (:vop-var vop)
-  (:save-p :compute-only)
-  (:generator 5
-     (note-this-location vop :internal-error)
-     (sc-case x
-        (long-reg
-         (case (tn-offset x)
-            (0
-             ;; x is in fr0
-             (inst fstp fr1))
-            (1
-             ;; x is in fr1
-             (inst fstp fr0))
-            (t
-             ;; x is in a FP reg, not fr0 or fr1
-             (inst fstp fr0)
-             (inst fstp fr0)
-             (inst fldd (make-random-tn :kind :normal
-                                        :sc (sc-or-lose 'double-reg)
-                                        :offset (- (tn-offset x) 2))))))
-        ((long-stack descriptor-reg)
-         (inst fstp fr0)
-         (inst fstp fr0)
-         (if (sc-is x long-stack)
-             (inst fldl (ea-for-lf-stack x))
-           (inst fldl (ea-for-lf-desc x)))))
-     (inst fxtract)
-     (case (tn-offset y)
-       (0
-        (inst fxch fr1))
-       (1)
-       (t (inst fxch fr1)
-          (inst fstd y)))))
-
-(define-vop (fatan)
-  (:translate %atan)
-  (:args (x :scs (long-reg long-stack descriptor-reg) :target fr0))
-  (:temporary (:sc long-reg :offset fr0-offset
-                   :from (:argument 0) :to :result) fr0)
-  (:temporary (:sc long-reg :offset fr1-offset
-                   :from (:argument 0) :to :result) fr1)
-  (:results (r :scs (long-reg)))
-  (:arg-types long-float)
-  (:result-types long-float)
-  (:policy :fast-safe)
-  (:note "inline atan function")
-  (:vop-var vop)
-  (:save-p :compute-only)
-  (:generator 5
-     (note-this-location vop :internal-error)
-     ;; Setup x in fr1 and 1.0 in fr0
-     (cond
-      ;; x in fr0
-      ((and (sc-is x long-reg) (zerop (tn-offset x)))
-       (inst fstp fr1))
-      ;; x in fr1
-      ((and (sc-is x long-reg) (= 1 (tn-offset x)))
-       (inst fstp fr0))
-      ;; x not in fr0 or fr1
-      (t
-       ;; Load x then 1.0
-       (inst fstp fr0)
-       (inst fstp fr0)
-       (sc-case x
-          (long-reg
-           (inst fldd (make-random-tn :kind :normal
-                                      :sc (sc-or-lose 'double-reg)
-                                      :offset (- (tn-offset x) 2))))
-          (long-stack
-           (inst fldl (ea-for-lf-stack x)))
-          (descriptor-reg
-           (inst fldl (ea-for-lf-desc x))))))
-     (inst fld1)
-     ;; Now have x at fr1; and 1.0 at fr0
-     (inst fpatan)
-     (inst fld fr0)
-     (case (tn-offset r)
-       ((0 1))
-       (t (inst fstd r)))))
-
-(define-vop (fatan2)
-  (:translate %atan2)
-  (:args (x :scs (long-reg long-stack descriptor-reg) :target fr1)
-         (y :scs (long-reg long-stack descriptor-reg) :target fr0))
-  (:temporary (:sc long-reg :offset fr0-offset
-                   :from (:argument 1) :to :result) fr0)
-  (:temporary (:sc long-reg :offset fr1-offset
-                   :from (:argument 0) :to :result) fr1)
-  (:results (r :scs (long-reg)))
-  (:arg-types long-float long-float)
-  (:result-types long-float)
-  (:policy :fast-safe)
-  (:note "inline atan2 function")
-  (:vop-var vop)
-  (:save-p :compute-only)
-  (:generator 5
-     (note-this-location vop :internal-error)
-     ;; Setup x in fr1 and y in fr0
-     (cond
-      ;; y in fr0; x in fr1
-      ((and (sc-is y long-reg) (zerop (tn-offset y))
-            (sc-is x long-reg) (= 1 (tn-offset x))))
-      ;; x in fr1; y not in fr0
-      ((and (sc-is x long-reg) (= 1 (tn-offset x)))
-       ;; Load y to fr0
-       (sc-case y
-          (long-reg
-           (copy-fp-reg-to-fr0 y))
-          (long-stack
-           (inst fstp fr0)
-           (inst fldl (ea-for-lf-stack y)))
-          (descriptor-reg
-           (inst fstp fr0)
-           (inst fldl (ea-for-lf-desc y)))))
-      ;; y in fr0; x not in fr1
-      ((and (sc-is y long-reg) (zerop (tn-offset y)))
-       (inst fxch fr1)
-       ;; Now load x to fr0
-       (sc-case x
-          (long-reg
-           (copy-fp-reg-to-fr0 x))
-          (long-stack
-           (inst fstp fr0)
-           (inst fldl (ea-for-lf-stack x)))
-          (descriptor-reg
-           (inst fstp fr0)
-           (inst fldl (ea-for-lf-desc x))))
-       (inst fxch fr1))
-      ;; y in fr1; x not in fr1
-      ((and (sc-is y long-reg) (= 1 (tn-offset y)))
-       ;; Load x to fr0
-       (sc-case x
-          (long-reg
-           (copy-fp-reg-to-fr0 x))
-          (long-stack
-           (inst fstp fr0)
-           (inst fldl (ea-for-lf-stack x)))
-          (descriptor-reg
-           (inst fstp fr0)
-           (inst fldl (ea-for-lf-desc x))))
-       (inst fxch fr1))
-      ;; x in fr0;
-      ((and (sc-is x long-reg) (zerop (tn-offset x)))
-       (inst fxch fr1)
-       ;; Now load y to fr0
-       (sc-case y
-          (long-reg
-           (copy-fp-reg-to-fr0 y))
-          (long-stack
-           (inst fstp fr0)
-           (inst fldl (ea-for-lf-stack y)))
-          (descriptor-reg
-           (inst fstp fr0)
-           (inst fldl (ea-for-lf-desc y)))))
-      ;; Neither y or x are in either fr0 or fr1
-      (t
-       ;; Load x then y
-       (inst fstp fr0)
-       (inst fstp fr0)
-       (sc-case x
-          (long-reg
-           (inst fldd (make-random-tn :kind :normal
-                                      :sc (sc-or-lose 'double-reg)
-                                      :offset (- (tn-offset x) 2))))
-          (long-stack
-           (inst fldl (ea-for-lf-stack x)))
-          (descriptor-reg
-           (inst fldl (ea-for-lf-desc x))))
-       ;; Load y to fr0
-       (sc-case y
-          (long-reg
-           (inst fldd (make-random-tn :kind :normal
-                                      :sc (sc-or-lose 'double-reg)
-                                      :offset (1- (tn-offset y)))))
-          (long-stack
-           (inst fldl (ea-for-lf-stack y)))
-          (descriptor-reg
-           (inst fldl (ea-for-lf-desc y))))))
-
-     ;; Now have y at fr0; and x at fr1
-     (inst fpatan)
-     (inst fld fr0)
-     (case (tn-offset r)
-       ((0 1))
-       (t (inst fstd r)))))
-
-) ; PROGN #+LONG-FLOAT
 
 ;;;; complex float VOPs
 
@@ -4140,7 +2141,6 @@
                :load-if (not (sc-is r complex-single-stack))))
   (:result-types complex-single-float)
   (:note "inline complex single-float creation")
-  (:policy :fast-safe)
   (:generator 5
     (sc-case r
       (complex-single-reg
@@ -4184,7 +2184,6 @@
                :load-if (not (sc-is r complex-double-stack))))
   (:result-types complex-double-float)
   (:note "inline complex double-float creation")
-  (:policy :fast-safe)
   (:generator 5
     (sc-case r
       (complex-double-reg
@@ -4229,7 +2228,6 @@
                :load-if (not (sc-is r complex-long-stack))))
   (:result-types complex-long-float)
   (:note "inline complex long-float creation")
-  (:policy :fast-safe)
   (:generator 5
     (sc-case r
       (complex-long-reg
@@ -4268,14 +2266,11 @@
   (:args (x :target r))
   (:results (r))
   (:variant-vars offset)
-  (:policy :fast-safe)
   (:generator 3
     (cond ((sc-is x complex-single-reg complex-double-reg
                   #+long-float complex-long-reg)
            (let ((value-tn
-                  (make-random-tn :kind :normal
-                                  :sc (sc-or-lose 'double-reg)
-                                  :offset (+ offset (tn-offset x)))))
+                  (make-random-tn (sc-or-lose 'double-reg) (+ offset (tn-offset x)))))
              (unless (location= value-tn r)
                (cond ((zerop (tn-offset r))
                       (copy-fp-reg-to-fr0 value-tn))
@@ -4385,25 +2380,3 @@
   (:result-types long-float)
   (:note "complex float imagpart")
   (:variant 1))
-
-;;; hack dummy VOPs to bias the representation selection of their
-;;; arguments towards a FP register, which can help avoid consing at
-;;; inappropriate locations
-(defknown double-float-reg-bias (double-float) (values))
-(define-vop (double-float-reg-bias)
-  (:translate double-float-reg-bias)
-  (:args (x :scs (double-reg double-stack) :load-if nil))
-  (:arg-types double-float)
-  (:policy :fast-safe)
-  (:note "inline dummy FP register bias")
-  (:ignore x)
-  (:generator 0))
-(defknown single-float-reg-bias (single-float) (values))
-(define-vop (single-float-reg-bias)
-  (:translate single-float-reg-bias)
-  (:args (x :scs (single-reg single-stack) :load-if nil))
-  (:arg-types single-float)
-  (:policy :fast-safe)
-  (:note "inline dummy FP register bias")
-  (:ignore x)
-  (:generator 0))

@@ -214,11 +214,8 @@ static lispobj* valid_ambiguous_pointer_p(lispobj ptr, int registerp)
     // exact pointer is always a winner
     if (compute_lispobj(start) == ptr) return start;
     unsigned char widetag = widetag_of(start);
-    // allow untagged and/or interior pointer to code, fdefn, funcallable-instance
-    // FIXME: could add a few more rejection filters
-    //        such as untagged ptr to 2nd word of fdefn
+    // allow untagged and/or interior pointer to code, funcallable-instance
     if (widetag == CODE_HEADER_WIDETAG ||
-        widetag == FDEFN_WIDETAG ||
         widetag == FUNCALLABLE_INSTANCE_WIDETAG)
         return start;
     // allow in-register untagged pointer to lockfree list node
@@ -243,8 +240,14 @@ static os_context_t* get_register_context(struct thread* th)
 static lispobj* get_stackptr(struct thread* th)
 {
     if (th == get_sb_vm_thread()) return (lispobj*)cur_thread_stackptr_at_entry;
+#ifdef LISP_FEATURE_NONSTOP_FOREIGN_CALL
+    lispobj* csp = th->control_stack_pointer;
+    if (csp) return csp;
+#endif
+
     os_context_t* context = get_register_context(th);
     if (context) return (lispobj*)(uword_t)*os_context_sp_addr(context);
+
     lose("No stack pointer for %p", th);
 }
 
@@ -295,18 +298,13 @@ deduce_thread(uword_t pointer, char** pc)
 }
 #endif
 
-static int non_nil_symbolp(lispobj x) {
-    return lowtag_of(x) == OTHER_POINTER_LOWTAG
-      && widetag_of((lispobj*)(x-OTHER_POINTER_LOWTAG)) == SYMBOL_WIDETAG;
-}
-
 static __attribute__((unused)) int tls_index_ok(lispobj tlsindex, struct vector* ignored_objects)
 {
     if (ignored_objects) {
         int i;
         for (i = vector_len(ignored_objects)-1; i >= 0; --i) {
             lispobj x = ignored_objects->data[i];
-            if (non_nil_symbolp(x) && tls_index_of(SYMBOL(x)) == tlsindex) return 0;
+            if (non_nil_symbol_p(x) && tls_index_of(SYMBOL(x)) == tlsindex) return 0;
         }
     }
     return 1; // is OK
@@ -365,8 +363,8 @@ static lispobj examine_threads(struct hopscotch_table* targets,
             }
         // Examine the binding stack
         *root_kind = BINDING_STACK;
-        where = (lispobj*)th->binding_stack_start;
-        end   = (lispobj*)get_binding_stack_pointer(th);
+        where = th->binding_stack_start;
+        end   = get_binding_stack_pointer(th);
         for( ; where < end ; where += 2)
             if (interestingp(*where, targets)) {
                 *root_thread = th;
@@ -485,7 +483,7 @@ static void maybe_show_object_name(lispobj obj, FILE* stream)
 
 static bool root_p(lispobj ptr, int criterion)
 {
-    if (ptr <= STATIC_SPACE_END) return 1; // always a root
+    if (ptr >= STATIC_SPACE_START && ptr < STATIC_SPACE_END) return 1; // always a root
     // 0 to 2 are in order of weakest to strongest condition for stopping,
     // i.e. criterion 0 implies that that largest number of objects
     // are considered roots.
@@ -673,13 +671,6 @@ static lispobj trace1(lispobj object,
         if (next.wordindex == 0 && (instancep(ptr) || functionp(ptr))) {
             target = instance_layout(native_pointer(ptr));
         }
-#ifdef LISP_FEATURE_COMPACT_SYMBOL
-        else if (next.wordindex == slot_index_of(symbol,name) &&
-                 lowtag_of(ptr) == OTHER_POINTER_LOWTAG &&
-                 widetag_of(&SYMBOL(ptr)->header) == SYMBOL_WIDETAG) {
-            target = decode_symbol_name(target);
-        }
-#endif
 #if FUN_SELF_FIXNUM_TAGGED
         else if (next.wordindex == 1 && functionp(ptr)
                  && widetag_of(native_pointer(ptr)) == CLOSURE_WIDETAG) {
@@ -749,9 +740,9 @@ static bool ignorep(lispobj* base_ptr, lispobj ignored_objects)
     return 0;
 }
 
-static uword_t build_refs(lispobj* where, lispobj* end,
-                          struct scan_state* ss)
+static uword_t build_refs(lispobj* where, lispobj* end, void* arg)
 {
+    struct scan_state* ss = arg;
     lispobj layout;
     sword_t nwords, scan_limit, i;
     uword_t n_objects = 0, n_scanned_words = 0,
@@ -883,7 +874,7 @@ static uword_t build_refs(lispobj* where, lispobj* end,
 static void scan_spaces(struct scan_state* ss)
 {
     struct scan_state old = *ss;
-    build_refs((lispobj*)NIL_SYMBOL_SLOTS_START, (lispobj*)NIL_SYMBOL_SLOTS_END, ss);
+    build_refs(NIL_SYMBOL_SLOTS_START, NIL_SYMBOL_SLOTS_END, ss);
     build_refs((lispobj*)STATIC_SPACE_OBJECTS_START, static_space_free_pointer, ss);
     show_tally(old, ss, "static");
 #ifdef LISP_FEATURE_IMMOBILE_SPACE
@@ -893,8 +884,7 @@ static void scan_spaces(struct scan_state* ss)
     show_tally(old, ss, "text");
 #endif
     old = *ss;
-    walk_generation((uword_t(*)(lispobj*,lispobj*,uword_t))build_refs,
-                    -1, (uword_t)ss);
+    walk_generation(build_refs, -1, ss);
     show_tally(old, ss, "dynamic");
 }
 
@@ -976,9 +966,6 @@ __attribute__((unused)) static void add_to_roots(os_context_register_t word, voi
     // fprintf(stderr, "  reg %lx -> %p\n", word, obj);
     if (obj) hopscotch_put(arg, compute_lispobj(obj), 1);
 }
-
-extern void visit_context_registers(void (*proc)(os_context_register_t, void*),
-                                    os_context_t *context, void*);
 
 /* Return number of sought objects that had paths to them.
  * Return -1 for invalid input.

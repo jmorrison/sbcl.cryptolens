@@ -22,7 +22,7 @@
 ;;;
 ;;; In:                 Stream, Eof-Errorp, Eof-Value
 ;;; Bin:                Stream, Eof-Errorp, Eof-Value
-;;; N-Bin:              Stream, Buffer, Size-Buffer, Start, Numbytes, Eof-Errorp
+;;; N-Bin:              Stream, Buffer, Start, Numbytes, Eof-Errorp
 ;;; Cout:               Stream, Character
 ;;; Bout:               Stream, Integer
 ;;; Sout:               Stream, String, Start, End
@@ -79,14 +79,19 @@
 ;;; the size of a stream in-buffer
 (defconstant +ansi-stream-in-buffer-length+ 512)
 
+;;; the amount of space we leave at the start of the in-buffer for
+;;; unreading
+;;;
+;;; (It's 4 instead of 1 to allow word-aligned copies.)
+(defconstant +ansi-stream-in-buffer-extra+
+  4) ; FIXME: should be symbolic constant
+
+
 (deftype ansi-stream-in-buffer ()
   `(simple-array (unsigned-byte 8) (,+ansi-stream-in-buffer-length+)))
 
 (deftype ansi-stream-cin-buffer ()
   `(simple-array character (,+ansi-stream-in-buffer-length+)))
-
-(deftype ansi-stream-csize-buffer ()
-  `(simple-array (unsigned-byte 8) (,+ansi-stream-in-buffer-length+)))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
 (defun %stream-opcode (name)
@@ -117,17 +122,20 @@
 ;;; streams extension)
 (defstruct (ansi-stream (:constructor nil)
                         (:copier nil))
-
   ;; input buffer
   ;;
   ;; (If a stream does not have an input buffer, then the IN-BUFFER
   ;; slot must must be NIL, and the IN-INDEX must be
-  ;; +ANSI-STREAM-IN-BUFFER-LENGTH+.  If a stream has a CIN-BUFFER, it
-  ;; must also have a CSIZE-BUFFER for the implementation of
-  ;; FILE-POSITION.)
+  ;; +ANSI-STREAM-IN-BUFFER-LENGTH+.
   (in-buffer nil :type (or ansi-stream-in-buffer null))
   (cin-buffer nil :type (or ansi-stream-cin-buffer null))
-  (csize-buffer nil :type (or ansi-stream-csize-buffer null))
+  ;; Various char-buffer positions needed to calculate the difference
+  ;; between bytes and characters
+  (char-buffer-byte-position-at 0 :type index)
+  (char-buffer-byte-position 0 :type index)
+  (char-buffer-byte-position-start 0 :type index)
+  (char-buffer-start 0 :type index)
+
   (in-index +ansi-stream-in-buffer-length+
             :type (integer 0 #.+ansi-stream-in-buffer-length+))
 
@@ -140,20 +148,25 @@
   ;; A character FD-STREAM uses this method to transfer octets from the
   ;; source buffer into characters of the destination buffer.
   (n-bin #'ill-bin :type                        ; n-byte input function
-   (sfunction (stream (simple-unboxed-array (*)) (or ansi-stream-csize-buffer null) index index t) index))
+   (sfunction (stream (or (simple-unboxed-array (*)) system-area-pointer)
+                      index index
+                      ;; EOF-ERROR-P, not used by character streams
+                      &optional t)
+              index))
 
   ;; output functions
-  (cout #'ill-out :type function)               ; WRITE-CHAR function
-  (bout #'ill-bout :type function)              ; byte output function
-  (sout #'ill-out :type function)               ; string output function
+  (cout #'ill-out :type (sfunction * t))               ; WRITE-CHAR function
+  (bout #'ill-bout :type (sfunction * t))              ; byte output function
+  (sout #'ill-out :type (sfunction * t))               ; string output function
 
   ;; other, less-used methods
   (misc #'no-op-placeholder :type (function (stream (integer 0 17) t) *))
 
   ;; Absolute character position, acting also as a generalized boolean
-  ;; in lieu of testing FORM-TRACKING-STREAM-P to see if we must
-  ;; maintain correctness of the slot in ANSI-STREAM-UNREAD-CHAR.
-  (input-char-pos nil :type (or null index)))
+  ;; in lieu of testing FORM-TRACKING-STREAM-P.
+  (input-char-pos nil :type (or null (or (integer #.(- +ansi-stream-in-buffer-length+)
+                                                  0)
+                                         index))))
 
 ;;; SYNONYM-STREAM type is needed by ANSI-STREAM-{INPUT,OUTPUT}-STREAM-P
 ;;; and also needed by OPEN (though not obviously), which is compiled
@@ -343,7 +356,7 @@
 ;;; using integers eliminates the load of many code header constants.
 ;;; Streams which don't want to handle every operation (don't end in a T clause)
 ;;; should specify :DEFAULT NIL to avoid an error.
-(defmacro stream-misc-case ((operation &key (default 'error)) &rest clauses)
+(defmacro stream-misc-case ((operation &key (default 'error)) &body clauses)
   (let* ((otherwise)
          (clauses
           (mapcar (lambda (clause)

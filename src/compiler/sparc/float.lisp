@@ -41,12 +41,10 @@
     ((member :sparc-v9 *backend-subfeatures*)
      (inst ldqf reg base offset))
     (t
-     (let ((reg0 (make-random-tn :kind :normal
-                                 :sc (sc-or-lose 'double-reg)
-                                 :offset (tn-offset reg)))
-           (reg2 (make-random-tn :kind :normal
-                                 :sc (sc-or-lose 'double-reg)
-                                 :offset (+ 2 (tn-offset reg)))))
+     (let ((reg0 (make-random-tn (sc-or-lose 'double-reg)
+                                 (tn-offset reg)))
+           (reg2 (make-random-tn (sc-or-lose 'double-reg)
+                                 (+ 2 (tn-offset reg)))))
        (cond ((integerp offset)
               (inst lddf reg0 base offset)
               (inst lddf reg2 base (+ offset (* 2 n-word-bytes))))
@@ -71,12 +69,10 @@
     ((member :sparc-v9 *backend-subfeatures*)
      (inst stqf reg base offset))
     (t
-     (let ((reg0 (make-random-tn :kind :normal
-                                 :sc (sc-or-lose 'double-reg)
-                                 :offset (tn-offset reg)))
-           (reg2 (make-random-tn :kind :normal
-                                 :sc (sc-or-lose 'double-reg)
-                                 :offset (+ 2 (tn-offset reg)))))
+     (let ((reg0 (make-random-tn (sc-or-lose 'double-reg)
+                                 (tn-offset reg)))
+           (reg2 (make-random-tn (sc-or-lose 'double-reg)
+                                 (+ 2 (tn-offset reg)))))
        (cond ((integerp offset)
               (inst stdf reg0 base offset)
               (inst stdf reg2 base (+ offset (* 2 n-word-bytes))))
@@ -105,12 +101,10 @@
      (inst fmovd dst src))
     (t
      (dotimes (i 2)
-       (let ((dst (make-random-tn :kind :normal
-                                  :sc (sc-or-lose 'single-reg)
-                                  :offset (+ i (tn-offset dst))))
-             (src (make-random-tn :kind :normal
-                                  :sc (sc-or-lose 'single-reg)
-                                  :offset (+ i (tn-offset src)))))
+       (let ((dst (make-random-tn (sc-or-lose 'single-reg)
+                                  (+ i (tn-offset dst))))
+             (src (make-random-tn (sc-or-lose 'single-reg)
+                                  (+ i (tn-offset src)))))
          (inst fmovs dst src))))))
 
 ;;; Exploit the V9 long-float move instruction. This is conditional
@@ -121,12 +115,10 @@
      (inst fmovq dst src))
     (t
      (dotimes (i 4)
-       (let ((dst (make-random-tn :kind :normal
-                                  :sc (sc-or-lose 'single-reg)
-                                  :offset (+ i (tn-offset dst))))
-             (src (make-random-tn :kind :normal
-                                  :sc (sc-or-lose 'single-reg)
-                                  :offset (+ i (tn-offset src)))))
+       (let ((dst (make-random-tn (sc-or-lose 'single-reg)
+                                  (+ i (tn-offset dst))))
+             (src (make-random-tn (sc-or-lose 'single-reg)
+                                  (+ i (tn-offset src)))))
          (inst fmovs dst src))))))
 
 (macrolet ((frob (vop sc format)
@@ -259,27 +251,21 @@
 ;;;; Complex float move functions
 
 (defun complex-single-reg-real-tn (x)
-  (make-random-tn :kind :normal :sc (sc-or-lose 'single-reg)
-                  :offset (tn-offset x)))
+  (make-random-tn (sc-or-lose 'single-reg) (tn-offset x)))
 (defun complex-single-reg-imag-tn (x)
-  (make-random-tn :kind :normal :sc (sc-or-lose 'single-reg)
-                  :offset (1+ (tn-offset x))))
+  (make-random-tn (sc-or-lose 'single-reg) (1+ (tn-offset x))))
 
 (defun complex-double-reg-real-tn (x)
-  (make-random-tn :kind :normal :sc (sc-or-lose 'double-reg)
-                  :offset (tn-offset x)))
+  (make-random-tn (sc-or-lose 'double-reg) (tn-offset x)))
 (defun complex-double-reg-imag-tn (x)
-  (make-random-tn :kind :normal :sc (sc-or-lose 'double-reg)
-                  :offset (+ (tn-offset x) 2)))
+  (make-random-tn (sc-or-lose 'double-reg) (+ (tn-offset x) 2)))
 
 #+long-float
 (defun complex-long-reg-real-tn (x)
-  (make-random-tn :kind :normal :sc (sc-or-lose 'long-reg)
-                  :offset (tn-offset x)))
+  (make-random-tn (sc-or-lose 'long-reg) (tn-offset x)))
 #+long-float
 (defun complex-long-reg-imag-tn (x)
-  (make-random-tn :kind :normal :sc (sc-or-lose 'long-reg)
-                  :offset (+ (tn-offset x) 4)))
+  (make-random-tn (sc-or-lose 'long-reg) (+ (tn-offset x) 4)))
 
 
 (define-move-fun (load-complex-single 2) (vop x y)
@@ -604,7 +590,6 @@
 (define-vop (float-op)
   (:args (x) (y))
   (:results (r))
-  (:policy :fast-safe)
   (:note "inline float arithmetic")
   (:vop-var vop)
   (:save-p :compute-only))
@@ -653,7 +638,6 @@
                 (:args (x :scs (,sc)))
                 (:results (y :scs (,sc)))
                 (:translate ,translate)
-                (:policy :fast-safe)
                 (:arg-types ,type)
                 (:result-types ,type)
                 (:note "inline float arithmetic")
@@ -673,12 +657,8 @@
      ;; Negate the MS part of the numbers, then copy over the rest
      ;; of the bits.
      (inst fnegs dst src)
-     (let ((dst-odd (make-random-tn :kind :normal
-                                    :sc (sc-or-lose 'single-reg)
-                                    :offset (+ 1 (tn-offset dst))))
-           (src-odd (make-random-tn :kind :normal
-                                    :sc (sc-or-lose 'single-reg)
-                                    :offset (+ 1 (tn-offset src)))))
+     (let ((dst-odd (make-random-tn (sc-or-lose 'single-reg) (+ 1 (tn-offset dst))))
+           (src-odd (make-random-tn (sc-or-lose 'single-reg) (+ 1 (tn-offset src)))))
        (inst fmovs dst-odd src-odd)))))
 
 (defun abs-double-reg (dst src)
@@ -689,19 +669,14 @@
      ;; Abs the MS part of the numbers, then copy over the rest
      ;; of the bits.
      (inst fabss dst src)
-     (let ((dst-2 (make-random-tn :kind :normal
-                                  :sc (sc-or-lose 'single-reg)
-                                  :offset (+ 1 (tn-offset dst))))
-           (src-2 (make-random-tn :kind :normal
-                                  :sc (sc-or-lose 'single-reg)
-                                  :offset (+ 1 (tn-offset src)))))
+     (let ((dst-2 (make-random-tn (sc-or-lose 'single-reg) (+ 1 (tn-offset dst))))
+           (src-2 (make-random-tn (sc-or-lose 'single-reg) (+ 1 (tn-offset src)))))
        (inst fmovs dst-2 src-2)))))
 
 (define-vop (abs/double-float)
   (:args (x :scs (double-reg)))
   (:results (y :scs (double-reg)))
   (:translate abs)
-  (:policy :fast-safe)
   (:arg-types double-float)
   (:result-types double-float)
   (:note "inline float arithmetic")
@@ -715,7 +690,6 @@
   (:args (x :scs (double-reg)))
   (:results (y :scs (double-reg)))
   (:translate %negate)
-  (:policy :fast-safe)
   (:arg-types double-float)
   (:result-types double-float)
   (:note "inline float arithmetic")
@@ -730,7 +704,6 @@
   (:args (x :scs (long-reg)))
   (:results (y :scs (long-reg)))
   (:translate abs)
-  (:policy :fast-safe)
   (:arg-types long-float)
   (:result-types long-float)
   (:note "inline float arithmetic")
@@ -744,14 +717,8 @@
       (t
        (inst fabss y x)
        (dotimes (i 3)
-         (let ((y-odd (make-random-tn
-                       :kind :normal
-                       :sc (sc-or-lose 'single-reg)
-                       :offset (+ i 1 (tn-offset y))))
-               (x-odd (make-random-tn
-                       :kind :normal
-                       :sc (sc-or-lose 'single-reg)
-                       :offset (+ i 1 (tn-offset x)))))
+         (let ((y-odd (make-random-tn (sc-or-lose 'single-reg) (+ i 1 (tn-offset y))))
+               (x-odd (make-random-tn (sc-or-lose 'single-reg) (+ i 1 (tn-offset x)))))
            (inst fmovs y-odd x-odd)))))))
 
 #+long-float
@@ -759,7 +726,6 @@
   (:args (x :scs (long-reg)))
   (:results (y :scs (long-reg)))
   (:translate %negate)
-  (:policy :fast-safe)
   (:arg-types long-float)
   (:result-types long-float)
   (:note "inline float arithmetic")
@@ -773,14 +739,8 @@
       (t
        (inst fnegs y x)
        (dotimes (i 3)
-         (let ((y-odd (make-random-tn
-                       :kind :normal
-                       :sc (sc-or-lose 'single-reg)
-                       :offset (+ i 1 (tn-offset y))))
-               (x-odd (make-random-tn
-                       :kind :normal
-                       :sc (sc-or-lose 'single-reg)
-                       :offset (+ i 1 (tn-offset x)))))
+         (let ((y-odd (make-random-tn (sc-or-lose 'single-reg) (+ i 1 (tn-offset y))))
+               (x-odd (make-random-tn (sc-or-lose 'single-reg) (+ i 1 (tn-offset x)))))
            (inst fmovs y-odd x-odd)))))))
 
 
@@ -790,17 +750,22 @@
   (:args (x) (y))
   (:conditional)
   (:info target not-p)
-  (:variant-vars format yep nope)
-  (:policy :fast-safe)
+  (:variant-vars format yep nope quiet)
   (:note "inline float comparison")
   (:vop-var vop)
   (:save-p :compute-only)
   (:generator 3
     (note-this-location vop :internal-error)
     (ecase format
-      (:single (inst fcmps x y))
-      (:double (inst fcmpd x y))
-      (:long (inst fcmpq x y)))
+      (:single (if quiet
+                   (inst fcmps x y)
+                   (inst fcmpes x y)))
+      (:double (if quiet
+                   (inst fcmpd x y)
+                   (inst fcmped x y)))
+      (:long (if quiet
+                 (inst fcmpq x y)
+                 (inst fcmpeq x y))))
     ;; The SPARC V9 doesn't need an instruction between a
     ;; floating-point compare and a floating-point branch.
     (unless (member :sparc-v9 *backend-subfeatures*)
@@ -818,21 +783,23 @@
   #+long-float
   (frob long-float-compare long-reg long-float))
 
-(macrolet ((frob (translate yep nope sname dname #+long-float lname)
+(macrolet ((frob (translate yep nope sname dname #+long-float lname &optional quiet)
              `(progn
                 (define-vop (,sname single-float-compare)
                   (:translate ,translate)
-                  (:variant :single ,yep ,nope))
+                  (:variant :single ,yep ,nope ,quiet))
                 (define-vop (,dname double-float-compare)
                   (:translate ,translate)
-                  (:variant :double ,yep ,nope))
+                  (:variant :double ,yep ,nope ,quiet))
                 #+long-float
                 (define-vop (,lname long-float-compare)
                   (:translate ,translate)
-                  (:variant :long ,yep ,nope)))))
+                  (:variant :long ,yep ,nope ,quiet)))))
   (frob < :l :ge </single-float </double-float #+long-float </long-float)
+  (frob quiet< :l :ge quiet</single-float quiet</double-float #+long-float quiet</long-float t)
   (frob > :g :le >/single-float >/double-float #+long-float >/long-float)
-  (frob = :eq :ne =/single-float =/double-float #+long-float =/long-float))
+  (frob = :eq :ne =/single-float =/double-float #+long-float =/long-float)
+  (frob quiet= :eq :ne quiet=/single-float quiet=/double-float #+long-float quiet=/long-float t))
 
 #+long-float
 (deftransform eql ((x y) (long-float long-float))
@@ -853,7 +820,6 @@
                 (:results (y :scs (,to-sc)))
                 (:arg-types signed-num)
                 (:result-types ,to-type)
-                (:policy :fast-safe)
                 (:note "inline float coercion")
                 (:translate ,translate)
                 (:vop-var vop)
@@ -884,7 +850,6 @@
                 (:results (y :scs (,to-sc)))
                 (:arg-types ,from-type)
                 (:result-types ,to-type)
-                (:policy :fast-safe)
                 (:note "inline float coercion")
                 (:translate ,translate)
                 (:vop-var vop)
@@ -919,7 +884,6 @@
                 (:arg-types ,from-type)
                 (:result-types signed-num)
                 (:translate ,trans)
-                (:policy :fast-safe)
                 (:note "inline float truncate")
                 (:vop-var vop)
                 (:save-p :compute-only)
@@ -965,7 +929,6 @@
   (:arg-types signed-num)
   (:result-types single-float)
   (:translate make-single-float)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 4
     (sc-case bits
@@ -1000,7 +963,6 @@
   (:arg-types signed-num unsigned-num)
   (:result-types double-float)
   (:translate make-double-float)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 2
     (let ((stack-tn (sc-case res
@@ -1026,7 +988,6 @@
   (:arg-types signed-num unsigned-num unsigned-num unsigned-num)
   (:result-types long-float)
   (:translate make-long-float)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 2
     (let ((stack-tn (sc-case res
@@ -1054,7 +1015,6 @@
   (:arg-types single-float)
   (:result-types signed-num)
   (:translate single-float-bits)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 4
     (sc-case bits
@@ -1085,7 +1045,6 @@
   (:arg-types double-float)
   (:result-types signed-num)
   (:translate double-float-high-bits)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 5
     (sc-case float
@@ -1109,7 +1068,6 @@
   (:arg-types double-float)
   (:result-types unsigned-num)
   (:translate double-float-low-bits)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 5
     (sc-case float
@@ -1134,14 +1092,11 @@
   (:arg-types long-float)
   (:result-types signed-num)
   (:translate long-float-exp-bits)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 5
     (sc-case float
       (long-reg
-       (let ((float (make-random-tn :kind :normal
-                                    :sc (sc-or-lose 'double-reg)
-                                    :offset (tn-offset float))))
+       (let ((float (make-random-tn (sc-or-lose 'double-reg) (tn-offset float))))
          (inst stdf float (current-nfp-tn vop)
                (tn-byte-offset stack-temp)))
        (inst ld exp-bits (current-nfp-tn vop)
@@ -1162,14 +1117,11 @@
   (:arg-types long-float)
   (:result-types unsigned-num)
   (:translate long-float-high-bits)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 5
     (sc-case float
       (long-reg
-       (let ((float (make-random-tn :kind :normal
-                                    :sc (sc-or-lose 'double-reg)
-                                    :offset (tn-offset float))))
+       (let ((float (make-random-tn (sc-or-lose 'double-reg) (tn-offset float))))
          (inst stdf float (current-nfp-tn vop)
                (tn-byte-offset stack-temp)))
        (inst ld high-bits (current-nfp-tn vop)
@@ -1190,14 +1142,11 @@
   (:arg-types long-float)
   (:result-types unsigned-num)
   (:translate long-float-mid-bits)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 5
     (sc-case float
       (long-reg
-       (let ((float (make-random-tn :kind :normal
-                                    :sc (sc-or-lose 'double-reg)
-                                    :offset (+ 2 (tn-offset float)))))
+       (let ((float (make-random-tn (sc-or-lose 'double-reg) (+ 2 (tn-offset float)))))
          (inst stdf float (current-nfp-tn vop)
                (tn-byte-offset stack-temp)))
        (inst ld mid-bits (current-nfp-tn vop)
@@ -1218,14 +1167,11 @@
   (:arg-types long-float)
   (:result-types unsigned-num)
   (:translate long-float-low-bits)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 5
     (sc-case float
       (long-reg
-       (let ((float (make-random-tn :kind :normal
-                                    :sc (sc-or-lose 'double-reg)
-                                    :offset (+ 2 (tn-offset float)))))
+       (let ((float (make-random-tn (sc-or-lose 'double-reg) (+ 2 (tn-offset float)))))
          (inst stdf float (current-nfp-tn vop)
                (tn-byte-offset stack-temp)))
        (inst ld lo-bits (current-nfp-tn vop)
@@ -1249,7 +1195,6 @@
   (:results (res :scs (unsigned-reg)))
   (:result-types unsigned-num)
   (:translate floating-point-modes)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:temporary (:sc unsigned-stack) temp)
   (:generator 3
@@ -1263,7 +1208,6 @@
   (:results (res :scs (unsigned-reg)))
   (:result-types unsigned-num)
   (:translate floating-point-modes)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:temporary (:sc double-stack) temp)
   (:generator 3
@@ -1282,7 +1226,6 @@
   (:arg-types unsigned-num)
   (:result-types unsigned-num)
   (:translate (setf floating-point-modes))
-  (:policy :fast-safe)
   (:temporary (:sc unsigned-stack) temp)
   (:vop-var vop)
   (:generator 3
@@ -1298,7 +1241,6 @@
   (:arg-types unsigned-num)
   (:result-types unsigned-num)
   (:translate (setf floating-point-modes))
-  (:policy :fast-safe)
   (:temporary (:sc double-stack) temp)
   (:temporary (:sc unsigned-reg) my-fsr)
   (:vop-var vop)
@@ -1331,7 +1273,6 @@
   (:arg-types unsigned-num)
   (:result-types unsigned-num)
   (:translate (setf floating-point-modes))
-  (:policy :fast-safe)
   (:temporary (:sc double-stack) temp)
   (:temporary (:sc unsigned-reg) my-fsr)
   (:vop-var vop)
@@ -1350,7 +1291,6 @@
   (:args (x :scs (double-reg)))
   (:results (y :scs (double-reg)))
   (:translate %sqrt)
-  (:policy :fast-safe)
   (:guard (or (member :sparc-v7 *backend-subfeatures*)
               (member :sparc-v8 *backend-subfeatures*)
               (member :sparc-v9 *backend-subfeatures*)))
@@ -1368,7 +1308,6 @@
   (:args (x :scs (long-reg)))
   (:results (y :scs (long-reg)))
   (:translate %sqrt)
-  (:policy :fast-safe)
   (:arg-types long-float)
   (:result-types long-float)
   (:note "inline float arithmetic")
@@ -1391,7 +1330,6 @@
                :load-if (not (sc-is r complex-single-stack))))
   (:result-types complex-single-float)
   (:note "inline complex single-float creation")
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 5
     (sc-case r
@@ -1419,7 +1357,6 @@
                :load-if (not (sc-is r complex-double-stack))))
   (:result-types complex-double-float)
   (:note "inline complex double-float creation")
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 5
     (sc-case r
@@ -1448,7 +1385,6 @@
                :load-if (not (sc-is r complex-long-stack))))
   (:result-types complex-long-float)
   (:note "inline complex long-float creation")
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 5
     (sc-case r
@@ -1473,7 +1409,6 @@
   (:results (r :scs (single-reg)))
   (:result-types single-float)
   (:variant-vars slot)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 3
     (sc-case x
@@ -1505,7 +1440,6 @@
   (:results (r :scs (double-reg)))
   (:result-types double-float)
   (:variant-vars slot)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 3
     (sc-case x
@@ -1538,7 +1472,6 @@
   (:results (r :scs (long-reg)))
   (:result-types long-float)
   (:variant-vars slot)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 4
     (sc-case x
@@ -1585,7 +1518,6 @@
             (:arg-types ,c-type)
             (:results (r :scs (,complex-reg)))
             (:result-types ,c-type)
-            (:policy :fast-safe)
             (:note "inline complex float arithmetic")
             (:translate %negate)
             (:generator ,cost
@@ -1611,7 +1543,6 @@
            (:results (r :scs (,complex-reg)))
            (:arg-types ,c-type ,c-type)
            (:result-types ,c-type)
-           (:policy :fast-safe)
            (:note "inline complex float arithmetic")
            (:translate ,op)
            (:generator ,cost
@@ -1647,7 +1578,6 @@
             (:results (r :scs (,complex-reg)))
             (:arg-types ,c-type ,r-type)
             (:result-types ,c-type)
-            (:policy :fast-safe)
             (:note "inline complex float/float arithmetic")
             (:translate ,op)
             (:generator ,cost
@@ -1681,7 +1611,6 @@
             (:results (r :scs (,complex-reg)))
             (:arg-types ,r-type ,c-type)
             (:result-types ,c-type)
-            (:policy :fast-safe)
             (:note "inline complex float/float arithmetic")
             (:translate +)
             (:generator ,cost
@@ -1711,7 +1640,6 @@
             (:results (r :scs (,complex-reg)))
             (:arg-types ,r-type ,c-type)
             (:result-types ,c-type)
-            (:policy :fast-safe)
             (:note "inline complex float/float arithmetic")
             (:translate -)
             (:generator ,cost
@@ -1743,7 +1671,6 @@
             (:results (r :scs (,complex-reg)))
             (:arg-types ,c-type ,c-type)
             (:result-types ,c-type)
-            (:policy :fast-safe)
             (:note "inline complex float multiplication")
             (:translate *)
             (:temporary (:scs (,real-reg)) prod-1 prod-2 prod-3 prod-4)
@@ -1780,7 +1707,6 @@
             (:results (r :scs (,complex-reg)))
             (:arg-types ,c-type ,c-type)
             (:result-types ,c-type)
-            (:policy :fast-safe)
             (:note "inline complex float multiplication")
             (:translate *)
             (:temporary (:scs (,real-reg)) p1 p2)
@@ -1843,7 +1769,6 @@
              (:results (r :scs (,complex-sc-type)))
              (:arg-types ,c-type ,r-type)
              (:result-types ,c-type)
-             (:policy :fast-safe)
              (:note "inline complex float arithmetic")
              (:translate *)
              (:temporary (:scs (,real-sc-type)) temp)
@@ -1866,7 +1791,6 @@
              (:results (r :scs (,complex-sc-type)))
              (:arg-types ,r-type ,c-type)
              (:result-types ,c-type)
-             (:policy :fast-safe)
              (:note "inline complex float arithmetic")
              (:translate *)
              (:temporary (:scs (,real-sc-type)) temp)
@@ -1938,7 +1862,6 @@
             (:results (r :scs (,complex-reg)))
             (:arg-types ,c-type ,c-type)
             (:result-types ,c-type)
-            (:policy :fast-safe)
             (:note "inline complex float division")
             (:translate /)
             (:temporary (:sc ,real-reg) ratio)
@@ -2013,7 +1936,6 @@
             (:results (r :scs (,complex-reg)))
             (:arg-types ,c-type ,c-type)
             (:result-types ,c-type)
-            (:policy :fast-safe)
             (:note "inline complex float division")
             (:translate /)
             (:temporary (:sc ,real-reg) ratio)
@@ -2085,7 +2007,6 @@
            (:results (r :scs (,complex-sc-type)))
            (:arg-types ,c-type ,r-type)
            (:result-types ,c-type)
-           (:policy :fast-safe)
            (:note "inline complex float arithmetic")
            (:translate /)
            (:generator ,cost
@@ -2116,7 +2037,6 @@
             (:results (r :scs (,complex-reg)))
             (:arg-types ,r-type ,c-type)
             (:result-types ,c-type)
-            (:policy :fast-safe)
             (:note "inline complex float division")
             (:translate /)
             (:temporary (:sc ,real-reg) ratio)
@@ -2176,7 +2096,6 @@
             (:results (r :scs (,complex-reg)))
             (:arg-types ,c-type)
             (:result-types ,c-type)
-            (:policy :fast-safe)
             (:note "inline complex conjugate")
             (:translate conjugate)
             (:generator ,cost
@@ -2236,7 +2155,6 @@
               (:translate ,trans-1)
               (:conditional)
               (:info target not-p)
-              (:policy :fast-safe)
               (:note "inline complex float/float comparison")
               (:vop-var vop)
               (:save-p :compute-only)
@@ -2263,7 +2181,6 @@
               (:translate ,trans-2)
               (:conditional)
               (:info target not-p)
-              (:policy :fast-safe)
               (:note "inline complex float/float comparison")
               (:vop-var vop)
               (:save-p :compute-only)
@@ -2303,7 +2220,6 @@
             (:translate =)
             (:conditional)
             (:info target not-p)
-            (:policy :fast-safe)
             (:note "inline complex float comparison")
             (:vop-var vop)
             (:save-p :compute-only)
@@ -2339,7 +2255,6 @@
             (:translate =)
             (:conditional)
             (:info target not-p)
-            (:policy :fast-safe)
             (:note "inline complex float comparison")
             (:vop-var vop)
             (:save-p :compute-only)
@@ -2416,7 +2331,6 @@
             (:results (r :scs (,sc-type)))
             (:arg-types ,type ,type)
             (:result-types ,type)
-            (:policy :fast-safe)
             (:note ,note)
             (:translate ,trans-name)
             (:guard (member :sparc-v9 *backend-subfeatures*))
@@ -2472,7 +2386,6 @@
   (:results (r :scs (descriptor-reg)))
   (:arg-types double-float double-float)
   (:result-types double-float)
-  (:policy :fast-safe)
   (:note "inline float max/min")
   (:translate %max-double-float)
   (:temporary (:scs (double-reg)) xval)

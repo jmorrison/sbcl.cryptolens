@@ -685,9 +685,9 @@ line break."
 
 (defun pprint-fill (stream list &optional (colon? t) atsign?)
   "Output LIST to STREAM putting :FILL conditional newlines between each
-   element. If COLON? is NIL (defaults to T), then no parens are printed
-   around the output. ATSIGN? is ignored (but allowed so that PPRINT-FILL
-   can be used with the ~/.../ format directive."
+   element. If `COLON?` is NIL (defaults to T), then no parens are
+   printed around the output. `ATSIGN?` is ignored (but allowed so
+   that PPRINT-FILL can be used with the `~/.../` format directive."
   (declare (ignore atsign?))
   (pprint-logical-block (stream list
                                 :prefix (if colon? "(" "")
@@ -701,9 +701,9 @@ line break."
 
 (defun pprint-linear (stream list &optional (colon? t) atsign?)
   "Output LIST to STREAM putting :LINEAR conditional newlines between each
-   element. If COLON? is NIL (defaults to T), then no parens are printed
-   around the output. ATSIGN? is ignored (but allowed so that PPRINT-LINEAR
-   can be used with the ~/.../ format directive."
+   element. If `COLON?` is NIL (defaults to T), then no parens are
+   printed around the output. `ATSIGN?` is ignored (but allowed so
+   that PPRINT-LINEAR can be used with the `~/.../` format directive."
   (declare (ignore atsign?))
   (pprint-logical-block (stream list
                                 :prefix (if colon? "(" "")
@@ -718,10 +718,10 @@ line break."
 (defun pprint-tabular (stream list &optional (colon? t) atsign? tabsize)
   "Output LIST to STREAM tabbing to the next column that is an even multiple
    of TABSIZE (which defaults to 16) between each element. :FILL style
-   conditional newlines are also output between each element. If COLON? is
-   NIL (defaults to T), then no parens are printed around the output.
-   ATSIGN? is ignored (but allowed so that PPRINT-TABULAR can be used with
-   the ~/.../ format directive."
+   conditional newlines are also output between each element. If
+   `COLON?` is NIL (defaults to T), then no parens are printed around
+   the output. `ATSIGN?` is ignored (but allowed so that
+   PPRINT-TABULAR can be used with the `~/.../` format directive."
   (declare (ignore atsign?))
   (pprint-logical-block (stream list
                                 :prefix (if colon? "(" "")
@@ -846,7 +846,7 @@ line break."
                               (key (car object)))
                           (if (functionp mapping)
                               (funcall mapping key)
-                              (sb-impl::gethash/eql key mapping nil))))))
+                              (sb-impl::gethash/eql-hash key mapping nil))))))
               (cond ((not cons-entry)
                      (dovector (entry (pp-dispatch-entries table) nil)
                        (when (funcall (pprint-dispatch-entry-test-fn
@@ -931,8 +931,7 @@ line break."
             (let ((symbols)
                   (ppd-v)
                   (code (fun-code-header hashtable)))
-              (loop for i from (+ sb-vm:code-constants-offset
-                                  sb-vm:code-slots-per-simple-fun)
+              (loop for i from sb-vm:code-constants-offset
                     below (code-header-words code)
                     do (let ((const (code-header-ref code i)))
                          (when (simple-vector-p const)
@@ -1464,7 +1463,7 @@ line break."
         (output-object object stream)
         (dx-let ((state (cons 0 stream)))
           (if obj-supplied-p
-              (with-circularity-detection (object stream)
+              (with-circularity-detection (object stream state)
                 (descend-into (stream)
                   (start-logical-block stream prefix per-line-p suffix)
                   (funcall proc object state stream)

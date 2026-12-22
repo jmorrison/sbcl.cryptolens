@@ -33,7 +33,7 @@
 ;;;   > #define HASHSET_LAYOUT_ID 283
 ;;;   > #define HASHSET_STORAGE_LAYOUT_ID 284
 ;;;
-(defparameter *popular-structure-types* (mapcar 'list '(
+(defglobal *popular-structure-types* (mapcar 'list '(
 SB-KERNEL:CTYPE
 HASH-TABLE
 PACKAGE
@@ -145,6 +145,7 @@ SB-C::LVAR-MODIFIED-ANNOTATION
 SB-DI::BOGUS-DEBUG-FUN
 #+sb-simd-pack SB-KERNEL:SIMD-PACK-TYPE
 #+sb-simd-pack-256 SB-KERNEL:SIMD-PACK-256-TYPE
+#+sb-simd-pack-512 SB-KERNEL:SIMD-PACK-512-TYPE
 #+sb-fasteval SB-INTERPRETER::SEXPR
 SB-C::MODULAR-CLASS
 SB-DI:DEBUG-BLOCK
@@ -259,18 +260,20 @@ SB-C::DXABLE-ARGS
        (setq id (if (= id -1) 6 ; hop over the wired IDs
                     (1+ id)))))))
 
-(defvar *general-layout-uniqueid-counter*  ; incremented before use
+(defglobal *general-layout-uniqueid-counter*  ; incremented before use
   (ecase sb-kernel::layout-id-type
     (signed-byte 127) ; predefined IDs range from -128 to 127
     (unsigned-byte 255))) ; all IDs are unsigned integers
 ;;; Conditions are numbered from -128 downward,
 ;;; but only if layout IDs can be negative.
-(defvar *condition-layout-uniqueid-counter* -128) ; decremented before use
+(defglobal *condition-layout-uniqueid-counter* -128) ; decremented before use
 
+#-sb-xc
 (defun choose-layout-id (name conditionp)
   (case name
-    ((t) 0)
+    ((t) nil)
     (structure-object 1)
+    (sb-impl::buffer 2)
     (layout 3)
     (sb-lockless::list-node 4)
     (sb-brothertree::unary-node 5)

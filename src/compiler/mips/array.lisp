@@ -13,7 +13,6 @@
 
 ;;;; Allocator for the array header.
 (define-vop (make-array-header)
-  (:policy :fast-safe)
   (:translate make-array-header)
   (:args (type :scs (any-reg))
          (rank :scs (any-reg)))
@@ -48,8 +47,7 @@
   (any-reg) positive-fixnum %set-array-dimension)
 
 (define-vop ()
-  (:translate %array-rank)
-  (:policy :fast-safe)
+  (:translate array-rank)
   (:args (x :scs (descriptor-reg)))
   (:results (res :scs (unsigned-reg)))
   (:result-types positive-fixnum)
@@ -58,14 +56,12 @@
     ;; ASSUMPTION: n-widetag-bits = 8 and rank is adjacent to widetag
     (inst lbu res x #+little-endian (- 1 other-pointer-lowtag)
                     #+big-endian    (- 2 other-pointer-lowtag))
-    (inst nop)
     (inst addu res 1)
     (inst and res array-rank-mask)))
 
 ;;;; Bounds checking routine.
 (define-vop (check-bound)
   (:translate %check-bound)
-  (:policy :fast-safe)
   (:args (array :scs (descriptor-reg))
          (bound :scs (any-reg descriptor-reg))
          (index :scs (any-reg descriptor-reg)))
@@ -108,7 +104,6 @@
     vector-data-offset other-pointer-lowtag (descriptor-reg any-reg) * data-vector-ref)
   (define-vop (data-vector-set/simple-vector)
     (:translate data-vector-set)
-    (:policy :fast-safe)
     (:args (object :scs (descriptor-reg)) (index :scs (any-reg))
            (value :scs (descriptor-reg any-reg null zero)))
     (:arg-types simple-vector tagged-num *)
@@ -122,11 +117,10 @@
       (inst addu ea object index)
       (inst addu ea ea (- (ash vector-data-offset word-shift) other-pointer-lowtag))
       (without-scheduling ()
-        (emit-gengc-barrier object ea temp (vop-nth-arg 2 vop) value)
+        (emit-gengc-barrier object ea temp (vop-nth-arg 2 vop))
         (storew value ea 0 0))))
   (define-vop (data-vector-set/simple-vector-c)
     (:translate data-vector-set)
-    (:policy :fast-safe)
     (:args (object :scs (descriptor-reg)) (value :scs (descriptor-reg any-reg null zero)))
     (:temporary (:scs (non-descriptor-reg)) ea temp)
     (:info index)
@@ -136,7 +130,7 @@
     (:generator 5
       (inst addu ea object (- (ash (+ vector-data-offset index) word-shift) other-pointer-lowtag))
       (without-scheduling ()
-        (emit-gengc-barrier object ea temp (vop-nth-arg 1 vop) value)
+        (emit-gengc-barrier object ea temp (vop-nth-arg 1 vop))
         (storew value object (+ vector-data-offset index) other-pointer-lowtag))))
 
   (def-partial-data-vector-frobs simple-base-string character
@@ -182,13 +176,12 @@
        (define-vop (,(symbolicate "DATA-VECTOR-REF/" type))
          (:note "inline array access")
          (:translate data-vector-ref)
-         (:policy :fast-safe)
          (:args (object :scs (descriptor-reg))
                 (index :scs (unsigned-reg)))
          (:arg-types ,type positive-fixnum)
          (:results (value :scs (any-reg)))
          (:result-types positive-fixnum)
-         (:temporary (:scs (interior-reg)) lip)
+         (:temporary (:scs (non-descriptor-reg)) lip)
          (:temporary (:scs (non-descriptor-reg) :to (:result 0)) temp result)
          (:generator 20
            (inst srl temp index ,bit-shift)
@@ -207,7 +200,6 @@
            (inst sll value result n-fixnum-tag-bits)))
        (define-vop (,(symbolicate "DATA-VECTOR-REF-C/" type))
          (:translate data-vector-ref)
-         (:policy :fast-safe)
          (:args (object :scs (descriptor-reg)))
          (:arg-types ,type
                      (:constant
@@ -233,13 +225,11 @@
        (define-vop (,(symbolicate "DATA-VECTOR-SET/" type))
          (:note "inline array store")
          (:translate data-vector-set)
-         (:policy :fast-safe)
          (:args (object :scs (descriptor-reg))
                 (index :scs (unsigned-reg) :target shift)
                 (value :scs (unsigned-reg zero immediate)))
          (:arg-types ,type positive-fixnum positive-fixnum)
-         (:temporary (:scs (interior-reg)) lip)
-         (:temporary (:scs (non-descriptor-reg)) temp old)
+         (:temporary (:scs (non-descriptor-reg)) lip temp old)
          (:temporary (:scs (non-descriptor-reg) :from (:argument 1)) shift)
          (:generator 25
            (inst srl temp index ,bit-shift)
@@ -272,7 +262,6 @@
                     other-pointer-lowtag))))
        (define-vop (,(symbolicate "DATA-VECTOR-SET-C/" type))
          (:translate data-vector-set)
-         (:policy :fast-safe)
          (:args (object :scs (descriptor-reg))
                 (value :scs (unsigned-reg zero immediate)))
          (:arg-types ,type
@@ -326,29 +315,26 @@
 (define-vop (data-vector-ref/simple-array-single-float)
   (:note "inline array access")
   (:translate data-vector-ref)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg)))
   (:arg-types simple-array-single-float positive-fixnum)
   (:results (value :scs (single-reg)))
   (:result-types single-float)
-  (:temporary (:scs (interior-reg)) lip)
+  (:temporary (:scs (non-descriptor-reg)) lip)
   (:generator 20
     (inst addu lip object index)
     (inst lwc1 value lip
           (- (* vector-data-offset n-word-bytes)
-             other-pointer-lowtag))
-    (inst nop)))
+             other-pointer-lowtag))))
 
 (define-vop (data-vector-set/simple-array-single-float)
   (:note "inline array store")
   (:translate data-vector-set)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg))
          (value :scs (single-reg)))
   (:arg-types simple-array-single-float positive-fixnum single-float)
-  (:temporary (:scs (interior-reg)) lip)
+  (:temporary (:scs (non-descriptor-reg)) lip)
   (:generator 20
     (inst addu lip object index)
     (inst swc1 value lip
@@ -358,13 +344,12 @@
 (define-vop (data-vector-ref/simple-array-double-float)
   (:note "inline array access")
   (:translate data-vector-ref)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg)))
   (:arg-types simple-array-double-float positive-fixnum)
   (:results (value :scs (double-reg)))
   (:result-types double-float)
-  (:temporary (:scs (interior-reg)) lip)
+  (:temporary (:scs (non-descriptor-reg)) lip)
   (:generator 20
     (inst addu lip object index)
     (inst addu lip index)
@@ -384,18 +369,16 @@
        (inst lwc1-odd value lip
              (+ (- (* vector-data-offset n-word-bytes)
                    other-pointer-lowtag)
-                n-word-bytes))))
-    (inst nop)))
+                n-word-bytes))))))
 
 (define-vop (data-vector-set/simple-array-double-float)
   (:note "inline array store")
   (:translate data-vector-set)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg))
          (value :scs (double-reg)))
   (:arg-types simple-array-double-float positive-fixnum double-float)
-  (:temporary (:scs (interior-reg)) lip)
+  (:temporary (:scs (non-descriptor-reg)) lip)
   (:generator 20
     (inst addu lip object index)
     (inst addu lip index)
@@ -421,12 +404,11 @@
 (define-vop (data-vector-ref/simple-array-complex-single-float)
   (:note "inline array access")
   (:translate data-vector-ref)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg)))
   (:arg-types simple-array-complex-single-float positive-fixnum)
   (:results (value :scs (complex-single-reg)))
-  (:temporary (:scs (interior-reg)) lip)
+  (:temporary (:scs (non-descriptor-reg)) lip)
   (:result-types complex-single-float)
   (:generator 5
     (inst addu lip object index)
@@ -436,19 +418,17 @@
                                 other-pointer-lowtag)))
     (let ((imag-tn (complex-single-reg-imag-tn value)))
       (inst lwc1 imag-tn lip (- (* (1+ vector-data-offset) n-word-bytes)
-                                other-pointer-lowtag)))
-    (inst nop)))
+                                other-pointer-lowtag)))))
 
 (define-vop (data-vector-set/simple-array-complex-single-float)
   (:note "inline array store")
   (:translate data-vector-set)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg))
          (value :scs (complex-single-reg)))
   (:arg-types simple-array-complex-single-float positive-fixnum
               complex-single-float)
-  (:temporary (:scs (interior-reg)) lip)
+  (:temporary (:scs (non-descriptor-reg)) lip)
   (:generator 5
     (inst addu lip object index)
     (inst addu lip index)
@@ -462,13 +442,12 @@
 (define-vop (data-vector-ref/simple-array-complex-double-float)
   (:note "inline array access")
   (:translate data-vector-ref)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg) :target shift))
   (:arg-types simple-array-complex-double-float positive-fixnum)
   (:results (value :scs (complex-double-reg)))
   (:result-types complex-double-float)
-  (:temporary (:scs (interior-reg)) lip)
+  (:temporary (:scs (non-descriptor-reg)) lip)
   (:temporary (:scs (any-reg) :from (:argument 1)) shift)
   (:generator 6
     (inst sll shift index n-fixnum-tag-bits)
@@ -478,19 +457,17 @@
                                 other-pointer-lowtag)))
     (let ((imag-tn (complex-double-reg-imag-tn value)))
       (ld-double imag-tn lip (- (* (+ vector-data-offset 2) n-word-bytes)
-                                other-pointer-lowtag)))
-    (inst nop)))
+                                other-pointer-lowtag)))))
 
 (define-vop (data-vector-set/simple-array-complex-double-float)
   (:note "inline array store")
   (:translate data-vector-set)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg) :target shift)
          (value :scs (complex-double-reg)))
   (:arg-types simple-array-complex-double-float positive-fixnum
               complex-double-float)
-  (:temporary (:scs (interior-reg)) lip)
+  (:temporary (:scs (non-descriptor-reg)) lip)
   (:temporary (:scs (any-reg) :from (:argument 1)) shift)
   (:generator 6
     (inst sll shift index n-fixnum-tag-bits)

@@ -27,6 +27,11 @@
 (defvar *seen-blocks*)
 (defvar *seen-funs*)
 
+(defvar *debug-print-types* nil)
+(defvar *debug-print-vop-temps* nil)
+#+sb-devel
+(defvar *debug-print-lvar-annotations* nil)
+
 ;;; Barf if NODE is in a block which wasn't reached during the graph
 ;;; walk.
 (defun check-node-reached (node)
@@ -428,7 +433,8 @@
      (let ((leaf (ref-leaf node)))
        (when (functional-p leaf)
          (if (functional-kind-eq leaf toplevel-xep)
-             (unless (component-toplevelish-p (block-component (node-block node)))
+             (unless (eq (component-kind (block-component (node-block node)))
+                         :toplevel)
                (barf ":TOPLEVEL-XEP ref in non-top-level component: ~S"
                      node))
              (check-fun-reached leaf node)))))
@@ -621,7 +627,10 @@
                      (template-more-results-type info) "results")
       (check-tn-refs (vop-temps vop) vop t 0 t "temps")
       (unless (or (= (length (vop-codegen-info vop))
-                     (template-info-arg-count info))
+                     (+ (template-info-arg-count info)
+                        (if (vop-info-gc-barrier info)
+                            1
+                            0)))
                   ;; Allow these 2 allocator vops to take an undeclared info arg
                   (member (vop-info-name info) '(sb-vm::fixed-alloc sb-vm::var-alloc))
                   ;; FIXME: The current representation for conditional
@@ -976,6 +985,10 @@
                :unknown))
       (format t "uv~D " (cont-num cont))
       (format t "v~D " (cont-num cont)))
+  #+sb-devel
+  (when (and *debug-print-lvar-annotations*
+             (lvar-annotations cont))
+    (format t "~a " (lvar-annotations cont)))
   (values))
 
 (defun print-lvar-stack (stack &optional (stream *standard-output*))
@@ -984,9 +997,6 @@
                    (eq (ir2-lvar-kind (lvar-info lvar)) :stack)
                    (cont-num lvar)
                    rest)))
-
-(defvar *debug-print-types* nil)
-(defvar *debug-print-vop-temps* nil)
 
 ;;; Print out the nodes in BLOCK in a format oriented toward
 ;;; representing what the code does.
@@ -1048,6 +1058,8 @@
            (loop for (index . target) in (jump-table-targets node)
                  do (format t "~a>" index)
                     (print-ctran (block-start target))))
+          (vop-jumper
+           (write-string "vop-jumper "))
           (bind
            (write-string "bind ")
            (print-leaf (bind-lambda node))
@@ -1057,7 +1069,10 @@
           (creturn
            (write-string "return ")
            (print-lvar (return-result node))
-           (print-leaf (return-lambda node)))
+           (print-leaf (return-lambda node))
+           (when *debug-print-types*
+             (write-char #\space)
+             (princ (type-specifier (return-result-type node)))))
           (entry
            (format t "entry ~S" (entry-exits node)))
           (exit
@@ -1095,7 +1110,12 @@
                    (write-string "}"))))
              (write-char #\space)))
           (cdynamic-extent
-           (format t "dynamic extent ~S" (dynamic-extent-values node))))
+           (format t "dynamic extent ~S" (dynamic-extent-values node))
+           (let ((info (dynamic-extent-info node)))
+             (write-string " {info: ")
+             (when info
+               (print-lvar info))
+             (write-string "}"))))
         (when (and *debug-print-types*
                    (valued-node-p node))
           (write-char #\space)
@@ -1113,25 +1133,42 @@
       (format t "cleanup ~s~%" (cleanup-kind (block-end-cleanup block)))))
   (values))
 
+(defun tn-write-count (tn)
+  (loop for ref = (tn-writes tn) then (tn-ref-next ref)
+        while ref
+        count t))
+
+(defun tn-read-count (tn)
+  (loop for ref = (tn-reads tn) then (tn-ref-next ref)
+        while ref
+        count t))
+
 ;;; Print the guts of a TN. (logic shared between PRINT-OBJECT (TN T)
 ;;; and printers for compound objects which contain TNs)
 (defun print-tn-guts (tn &optional (stream *standard-output*))
   (declare (type tn tn))
-  (let ((leaf (tn-leaf tn)))
-    (cond (leaf
-           (print-leaf leaf stream)
-           (format stream "!~D" (tn-id tn)))
-          (t
-           (format stream "t~D" (tn-id tn))))
-    (when (and (tn-sc tn) (tn-offset tn))
-      (format stream "[~A]" (location-print-name tn)))
-    (format stream " ~s~@[ ~a~]~@[ ~a~]" (tn-kind tn)
-            (and *debug-print-types*
-                 (and (tn-sc tn)
-                      (sc-name (tn-sc tn))))
-            (and *debug-print-types*
-                 (and (tn-primitive-type tn)
-                      (primitive-type-name (tn-primitive-type tn)))))))
+  (flet ((print-tn-name (tn)
+           (let ((leaf (tn-leaf tn)))
+             (cond (leaf
+                    (print-leaf leaf stream)
+                    (format stream "!~D" (tn-id tn)))
+                   (t
+                    (format stream "t~D" (tn-id tn))))
+             (when (and (tn-sc tn) (tn-offset tn))
+               (format stream "[~A]" (location-print-name tn))))))
+    (print-tn-name tn)
+    (format stream " ~s" (tn-kind tn))
+    (when (eq (tn-kind tn) :alias)
+      (format stream " to ")
+      (print-tn-name (tn-save-tn tn)))
+    (when *debug-print-types*
+      (format stream "~@[ ~a~]~@[ ~a~]"
+              (and (tn-sc tn)
+                   (sc-name (tn-sc tn)))
+              (and (tn-primitive-type tn)
+                   (primitive-type-name (tn-primitive-type tn)))))
+    #+nil
+    (format stream "/r~aw~a/" (tn-read-count tn) (tn-write-count tn))))
 
 ;;; Print the TN-REFs representing some operands to a VOP, linked by
 ;;; TN-REF-ACROSS.
@@ -1158,6 +1195,15 @@
   (pprint-logical-block (*standard-output* nil)
     (princ (vop-name vop))
     (princ #\space)
+    (let ((node (vop-node vop)))
+      (cond ((bind-p node)
+             (princ (functional-debug-name (bind-lambda node)))
+             (princ #\Space))
+            ((combination-p node)
+             (when (and (member (combination-info node) '(:local :full))
+                        (vop-info-save-p (vop-info vop)))
+               (princ (combination-fun-debug-name node))
+               (pprint-newline :linear)))))
     (pprint-indent :current 0)
     (print-operands (vop-args vop))
     (when *debug-print-vop-temps*
@@ -1348,22 +1394,18 @@
                    (res (global-conflicts-tn gtn))))
                (res)))))))
 
-(defun nth-vop (thing n)
-  "Return the Nth VOP in the IR2-BLOCK pointed to by THING."
-  (let ((block (block-info (block-or-lose thing))))
-    (do ((i 0 (1+ i))
-         (vop (ir2-block-start-vop block) (vop-next vop)))
-        ((= i n) vop))))
-
 (defun show-transform-p (showp fun-name)
   (or (and (listp showp) (member fun-name showp :test 'equal))
       (eq showp t)))
 
-(defun show-transform (kind name new-form &optional combination)
+(defvar *debug-print-transform* nil)
+
+(defun show-transform (kind name new-form &optional combination transform)
   (let ((*print-length* 100)
         (*print-level* 50)
-        (*print-right-margin* 128))
-    (format *trace-output* "~&xform (~a) ~S ~% -> ~S~%"
+        (*print-right-margin* 128)
+        (*print-readably* nil))
+    (format *trace-output* "~&xform (~a) ~S~@[ -> ~S~]~@[  ~s~]~% => ~S~%"
             kind
             (if combination
                 (cons name
@@ -1372,6 +1414,10 @@
                                         (lvar-value arg)
                                         (type-specifier (lvar-type arg)))))
                 name)
+            (and combination
+                 (type-specifier (node-derived-type combination)))
+            (when *debug-print-transform*
+              transform)
             new-form)))
 
 (defun show-type-derivation (combination type)
@@ -1405,7 +1451,7 @@ is replaced with replacement."
           when pos do (write-string replacement out)
             while pos)))
 
-(defun ir1-to-dot (component output-file)
+(defun ir1-to-dot (component output-file &key show-constraints)
   (with-open-file (stream output-file :if-exists :supersede
                                       :if-does-not-exist :create
                                       :direction :output)
@@ -1434,7 +1480,9 @@ is replaced with replacement."
                          (block-label block)
                          (replace-all
                           (replace-all (with-output-to-string (*standard-output*)
-                                         (print-nodes block))
+                                         (if show-constraints
+                                             (print-constraints block)
+                                             (print-nodes block)))
                                        (string #\Newline)
                                        "\\l")
                           "\""
@@ -1482,20 +1530,27 @@ is replaced with replacement."
   (do-conset-elements (con conset)
     (print-constraint con kind)))
 
-(defun print-constraints (component &optional kind)
-  (do-blocks (block component)
-    (handler-case (progn
-                    (terpri)
-                    (terpri)
-                    ;(print-conset (block-in block) kind)
-                    (print-nodes block)
-                    (let ((last (block-last block)))
-                      (cond ((if-p last)
-                             (format t "  CONSEQ~%")
-                             (print-conset (if-consequent-constraints last) kind)
-                             (format t "  ALT~%")
-                             (print-conset (if-alternative-constraints last) kind))
-                            (t
-                             (print-conset (block-out block) kind)))))
-      (error (condition)
-        (format t "~&~A...~%" condition)))))
+(defun print-conset-difference (set1 set2)
+  (let ((diff1 (conset-difference (copy-conset set1) set2))
+        (diff2 (conset-difference (copy-conset set2) set1)))
+    (format t "Not in set1~%")
+    (print-conset diff1)
+    (format t "Not in set2~%")
+    (print-conset diff2)))
+
+(defun print-constraints (block &optional kind)
+  (handler-case (progn
+                  (terpri)
+                  (terpri)
+                  (print-conset (block-in block) kind)
+                  (print-nodes block)
+                  (let ((last (block-last block)))
+                    (cond ((if-p last)
+                           (format t "  CONSEQ~%")
+                           (print-conset (if-consequent-constraints last) kind)
+                           (format t "  ALT~%")
+                           (print-conset (if-alternative-constraints last) kind))
+                          (t
+                           (print-conset (block-out block) kind)))))
+    (error (condition)
+      (format t "~&~A...~%" condition))))

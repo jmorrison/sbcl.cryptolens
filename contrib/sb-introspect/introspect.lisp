@@ -17,11 +17,9 @@
 ;;; own project, there will be much wailing and gnashing of teeth.
 ;;; Your teeth.  If need be, we'll kick them for you.  This is a
 ;;; contrib, we're allowed to look in internals.  You're an
-;;; application programmer, and are not.
+;;; application programmer and are not.
 
 ;;; TODO
-;;; 1) structs don't have within-file location info.  problem for the
-;;;   structure itself, accessors, the copier and the predicate
 ;;; 3) error handling.  Signal random errors, or handle and resignal 'our'
 ;;;   error, or return NIL?
 ;;; 4) FIXMEs
@@ -69,7 +67,7 @@
 ;;;
 (deftype debug-info ()
   "Structure containing all the debug information related to a function.
-Function objects reference debug-infos which in turn reference
+Function objects reference debug-infos, which in turn reference
 debug-sources and so on."
   'sb-c::compiled-debug-info)
 
@@ -94,8 +92,10 @@ include the pathname of the file and the position of the definition."
   (sb-c::debug-info-source debug-info))
 
 (defun valid-function-name-p (name)
-  "True if NAME denotes a valid function name, ie. one that can be passed to
-FBOUNDP."
+  "See if NAME is a valid function name. In addition to the ANSI
+definition of function name, which is symbols plus lists like (SETF
+SYMBOL), SBCL allows (SB-EXT:CAS SYMBOL) and various internal
+constructs."
   (and (sb-int:valid-function-name-p name) t))
 
 ;;;; Utilities for code
@@ -110,9 +110,9 @@ FBOUNDP."
 (declaim (inline map-allocated-code-components))
 (defun map-allocated-code-components (spaces fn)
   "Call FN for each allocated code component in one of SPACES.  FN
-receives the object and its size as arguments.  SPACES should be a
-list of the symbols :dynamic, :static, :read-only, or :immobile on
-#+immobile-space"
+receives the object and its size as arguments. SPACES should be a list
+of the symbols :DYNAMIC, :STATIC, :READ-ONLY, or :IMMOBILE on
+#+IMMOBILE-SPACE. The shorthand (:ALL) is also accepted."
   (apply #'sb-vm:map-allocated-objects
      (lambda (obj header size)
        (when (= sb-vm:code-header-widetag header)
@@ -121,13 +121,24 @@ list of the symbols :dynamic, :static, :read-only, or :immobile on
 
 (declaim (inline map-caller-code-components))
 (defun map-caller-code-components (function spaces fn)
-  "Call FN for each code component with a fdefn for FUNCTION in its
+  "Call FN for each code component with a FDEFN for FUNCTION in its
 constant pool."
   (let ((function (coerce function 'function)))
     (map-allocated-code-components
      spaces
      (lambda (obj size)
        (declare (ignore size))
+       ;; There are no constants for linkage-space calls. Not only that,
+       ;; but certain linkage entry refs get elided because it is not
+       ;; required for liveness from a GC perspective.
+       #+linkage-space
+       (dolist (index (sb-c:unpack-code-fixup-locs (sb-vm::%code-fixups obj)))
+         (let ((ep (sb-sys:sap-ref-word
+                    (sb-alien:extern-alien "linkage_space" sb-sys:system-area-pointer)
+                    (ash index sb-vm:word-shift))))
+           (when (eq (sb-kernel:%make-lisp-obj (+ ep -16 sb-vm:fun-pointer-lowtag)) function)
+             (funcall fn obj))))
+       #-linkage-space
        (map-code-constants
         obj
         (lambda (constant)
@@ -137,32 +148,112 @@ constant pool."
 
 ;;;; Finding definitions
 
-(defstruct definition-source
-  ;; Pathname of the source file that the definition was compiled from.
-  ;; This is null if the definition was not compiled from a file.
-  (pathname nil :type (or null pathname))
-  ;; Source-path of the definition within the file.
-  ;; This may be incomplete depending on the debug level at which the
-  ;; source was compiled.
-  (form-path '() :type list)
-  ;; Depth first number of the form.
-  ;; FORM-PATH above usually contains just the top-level form number,
-  ;; ideally the proper form path could be dervied from the
-  ;; form-number and the tlf-number, but it's a bit complicated and
-  ;; Slime already knows how to deal with form numbers, so delegate
-  ;; that job to Slime.
-  (form-number nil :type (or null unsigned-byte))
-  ;; Character offset of the top-level-form containing the definition.
-  ;; This corresponds to the first element of form-path.
-  (character-offset nil :type (or null unsigned-byte))
-  ;; File-write-date of the source file when compiled.
-  ;; Null if not compiled from a file.
-  (file-write-date nil :type (or null unsigned-byte))
-  ;; plist from WITH-COMPILATION-UNIT
-  (plist nil)
+(defmacro defstruct* (name-and-options &rest slot-descriptions)
+  "Like DEFSTRUCT, but support :DOCUMENTATION among slot options.
+The documentation is attached to the slot's STRUCTURE-ACCESSOR.
+Example:
+
+    (defstruct* my-struct
+      (my-slot nil :documentation \"docstring\"))
+
+In addition to the normal DEFSTRUCT processing, the above also does
+the moral equivalent of
+
+    (setf (documentation 'my-struct-my-slot 'function) \"docstring\")"
+  (destructuring-bind (name &rest options)
+      (sb-c::ensure-list name-and-options)
+    (let* ((conc-name-option (find :conc-name options :key (lambda (x)
+                                                             (if (consp x)
+                                                                 (car x)
+                                                                 x))))
+           (conc-name (cond ((not conc-name-option)
+                             (format nil "~A-" name))
+                            ((or (atom conc-name-option)
+                                 (null (cdr conc-name-option))
+                                 (null (second conc-name-option)))
+                             "")
+                            (t
+                             (string (second conc-name-option)))))
+           (not-found (gensym))
+           (set-doc-forms ())
+           (new-sds
+             (loop
+               for sd in slot-descriptions
+               collect (let ((documentation
+                               (and (listp sd)
+                                    (getf (cddr sd) :documentation not-found))))
+                         (cond
+                           ((or (not (listp sd))
+                                (eq documentation not-found))
+                            sd)
+                           (t
+                            (let ((accessor-name (intern
+                                                  (format nil "~A~A" conc-name
+                                                          (first sd)))))
+                              (push `(setf (documentation ',accessor-name
+                                                          'function)
+                                           ,documentation)
+                                    set-doc-forms))
+                            (let ((sd (copy-seq sd)))
+                              (remf (cddr sd) :documentation)
+                              sd)))))))
+      `(progn
+         (defstruct ,name-and-options
+           ,@new-sds)
+         ,@set-doc-forms))))
+
+;;; FIXME: Rename this
+(defstruct* definition-source
+  "This structure identifies a sexp in a compiled file.
+Despite the name, the source location may not correspond to a
+definition but to e.g. a function call (see WHO-CALLS)."
+  (pathname
+   nil :type (or null pathname)
+   :documentation "Pathname of the source file.
+This is NIL if the source location is not in a compiled file.")
+  (form-path
+   '() :type list
+   :documentation "List of indices that identify the sexp in the
+file given by DEFINITION-SOURCE-PATHNAME. The first element in the
+list is the index of the top-level form that contains the sexp. If the
+file was compiled at a high enough debug level, then the rest of the
+elements recursively index into the list structure of the top-level
+form.
+
+Thus, the form path is somewhat stable regarding edits in the file,
+but it gets invalidated by, for example, inserting a new top-level
+form before the sexp in question.")
+  (form-number
+   nil :type (or null unsigned-byte)
+   :documentation "Depth-first index of the sexp within the top-level
+form identified by the first element of DEFINITION-SOURCE-FORM-PATH.
+That is, this is the index of the sexp in the list of subexpressions
+of the top-level form ordered according to depth-first traversal. 0
+corresponds to the top-level form itself.
+
+When combined with the index of the top-level form (given by the first
+element of DEFINITION-SOURCE-FORM-PATH), the form number allows
+reconstruction of the rest of the form path, which may be missing.
+This requires parsing the source file. Currently, this job is
+delegated to e.g. SLIME.")
+  (character-offset
+   nil :type (or null unsigned-byte)
+   :documentation "Character offset of the top-level form containing
+the sexp.")
+  (file-write-date
+   nil :type (or null unsigned-byte)
+   :documentation "FILE-WRITE-DATE of DEFINITION-SOURCE-PATHNAME at
+the time of compilation. NIL if not compiled from a file.")
+  (plist
+   nil
+   :documentation "The `SOURCE-PLIST` from WITH-COMPILATION-UNIT in effect
+when the file was compiled.")
   ;; Any extra metadata that the caller might be interested in. For
-  ;; example the specializers of the method whose definition-source this
-  ;; is.
+  ;; example, DEFINITION-SOURCE of a method contains the specializers
+  ;; of the method to help disambiguate it.
+  ;;
+  ;; FIXME: This is currently unexported, but it is also necessary to
+  ;; disambiguate methods. See e.g. WHO-SPECIALIZES-DIRECTLY.
   (description nil :type list))
 
 (defun vops-translating-fun (name)
@@ -181,8 +272,10 @@ constant pool."
                               vop
                               (gethash (sb-c::vop-info-name vop)
                                        sb-c::*backend-parsed-vops*))
-          for name = (sb-c::vop-parse-name vop-parse)
-          for loc = (sb-c::vop-parse-source-location vop-parse)
+          for name = (and vop-parse
+                          (sb-c::vop-parse-name vop-parse))
+          for loc = (and vop-parse
+                         (sb-c::vop-parse-source-location vop-parse))
           when loc
           collect (let ((source (translate-source-location loc)))
                     (setf (definition-source-description source)
@@ -192,48 +285,63 @@ constant pool."
                     source))))
 
 (defun find-definition-sources-by-name (name type)
-  "Returns a list of DEFINITION-SOURCEs for the objects of type TYPE
-defined with name NAME. NAME may be a symbol or a extended function
-name. Type can currently be one of the following:
+  "Returns a list of DEFINITION-SOURCEs for definitions of NAME with
+the given definition TYPE. A DEFINITION-SOURCE object is always
+returned for definitions that exist, but the source location (e.g.
+DEFINITION-SOURCE-PATHNAME) may be missing. TYPE can currently be one
+of the following.
 
-   (Public)
-   :CLASS
-   :COMPILER-MACRO
-   :CONDITION
-   :CONSTANT
-   :FUNCTION
-   :GENERIC-FUNCTION
-   :MACRO
-   :METHOD
-   :METHOD-COMBINATION
-   :PACKAGE
-   :SETF-EXPANDER
-   :STRUCTURE
-   :SYMBOL-MACRO
-   :TYPE
-   :ALIEN-TYPE
-   :VARIABLE
-   :DECLARATION
+- Public definition types:
 
-   (Internal)
-   :OPTIMIZER
-   :SOURCE-TRANSFORM
-   :TRANSFORM
-   :VOP
-   :IR1-CONVERT
+    :CLASS
+    :COMPILER-MACRO
+    :CONDITION
+    :CONSTANT
+    :FUNCTION
+    :GENERIC-FUNCTION
+    :MACRO
+    :METHOD
+    :METHOD-COMBINATION
+    :PACKAGE
+    :SETF-EXPANDER
+    :STRUCTURE
+    :SYMBOL-MACRO
+    :TYPE
+    :ALIEN-TYPE
+    :ALIEN-CALLBACK
+    :VARIABLE
+    :DECLARATION
 
-If an unsupported TYPE is requested, the function will return NIL.
-"
+- Internal definition types:
+
+    :OPTIMIZER
+    :SOURCE-TRANSFORM
+    :TRANSFORM
+    :VOP
+    :IR1-CONVERT
+
+Definition types are disjoint. For example, :TYPE refers to DEFTYPEs
+but not CLASSes or SB-ALIEN:DEFINE-ALIEN-TYPE, as those are of
+definition type :CLASS and :ALIEN-TYPE, respectively. :FUNCTION does
+not include :GENERIC-FUNCTION, :CLASS does not include :STRUCTURE,
+etc. :VARIABLE refers to non-constant dynamic variables (e.g. those
+defined with DEFVAR, DEFPARAMETER, SB-EXT:DEFGLOBAL or
+SB-ALIEN:DEFINE-ALIEN-VARIABLE but not with DEFCONSTANT).
+
+Valid NAMEs are generally SYMBOLs with the following exceptions:
+
+- For :COMPILER-MACRO, :FUNCTION, :GENERIC-FUNCTION and :METHOD,
+  anything that's VALID-FUNCTION-NAME-P is valid.
+
+- For :PACKAGE, string designators are valid.
+
+If an unsupported TYPE is requested or NAME is invalid, this function
+returns NIL."
   (flet ((get-class (name)
            (and (symbolp name)
                 (find-class name nil)))
          (real-fdefinition (name)
-           ;; for getting the real function object, even if the
-           ;; function is being profiled
-           (let ((profile-info (gethash name sb-profile::*profiled-fun-name->info*)))
-             (if profile-info
-                 (sb-profile::profile-info-encapsulated-fun profile-info)
-                 (fdefinition name)))))
+           (sb-ext:unencapsulated-function name)))
     (ensure-list
      (case type
        ((:variable)
@@ -254,22 +362,28 @@ If an unsupported TYPE is requested, the function will return NIL.
                    (macro-function name))
           (find-definition-source (macro-function name))))
        ((:compiler-macro)
-        (when (compiler-macro-function name)
+        (when (and (valid-function-name-p name)
+                   (compiler-macro-function name))
           (find-definition-source (compiler-macro-function name))))
        (:ir1-convert
         (let ((converter (info :function :ir1-convert name)))
           (and converter
-           (find-definition-source converter))))
+               (find-definition-source converter))))
        ((:function :generic-function)
-        (when (and (fboundp name)
-                   (or (consp name)
-                       (and
-                        (not (macro-function name))
-                        (not (special-operator-p name)))))
-          (let ((fun (real-fdefinition name)))
-            (when (eq (not (typep fun 'generic-function))
-                      (not (eq type :generic-function)))
-              (find-definition-source fun)))))
+        (when (valid-function-name-p name)
+          (if (fboundp name)
+              (when (and (or (consp name)
+                             (and
+                              (not (macro-function name))
+                              (not (special-operator-p name)))))
+                (let ((fun (real-fdefinition name)))
+                  (when (eq (not (typep fun 'generic-function))
+                            (not (eq type :generic-function)))
+                    (find-definition-source fun))))
+              (let ((dd (info :function :source-transform name)))
+                (when (typep dd '(cons defstruct-description))
+                  (find-definition-sources-by-name (dd-name (car dd))
+                                                   :structure))))))
        ((:type)
         ;; Source locations for types are saved separately when the expander
         ;; is a closure without a good source-location.
@@ -280,7 +394,7 @@ If an unsupported TYPE is requested, the function will return NIL.
                 (when (functionp expander-fun)
                   (find-definition-source expander-fun))))))
        ((:method)
-        (when (fboundp name)
+        (when (and (valid-function-name-p name) (fboundp name))
           (let ((fun (real-fdefinition name)))
             (when (typep fun 'generic-function)
               (loop for method in (sb-mop::generic-function-methods
@@ -318,10 +432,9 @@ If an unsupported TYPE is requested, the function will return NIL.
             (translate-source-location
              (sb-pcl::method-combination-info-source-location info)))))
        ((:package)
-        (when (symbolp name)
-          (let ((package (find-package name)))
-            (when package
-              (find-definition-source package)))))
+        (let ((package (ignore-errors (find-package name))))
+          (when package
+            (find-definition-source package))))
        ;; TRANSFORM and OPTIMIZER handling from swank-sbcl
        ((:transform)
         (let ((fun-info (info :function :info name)))
@@ -334,7 +447,9 @@ If an unsupported TYPE is requested, the function will return NIL.
                   for note = (sb-c::transform-note xform)
                   do (setf (definition-source-description source)
                            (if (consp typespec)
-                               (list (second typespec) note)
+                               (if (eq (third typespec) '*)
+                                   (list (second typespec) note)
+                                   (list (second typespec) (third typespec) note))
                                (list note)))
                   collect source))))
        ((:optimizer)
@@ -346,33 +461,45 @@ If an unsupported TYPE is requested, the function will return NIL.
                             (sb-c:fun-info-optimizer . sb-c:optimizer)
                             (sb-c:fun-info-ir2-convert . sb-c:ir2-convert)
                             (sb-c::fun-info-ir2-hook . sb-c::ir2-hook)
-                            (sb-c::fun-info-stack-allocate-result
-                             . sb-c::stack-allocate-result)
-                            (sb-c::fun-info-constraint-propagate
-                             . sb-c::constraint-propagate)
-                            (sb-c::fun-info-constraint-propagate-if
-                             . sb-c::constraint-propagate-if)
-                            (sb-c::fun-info-call-type-deriver
-                             . sb-c::call-type-deriver))))
+                            (sb-c::fun-info-stack-allocate-result . sb-c::stack-allocate-result)
+                            (sb-c::fun-info-constraint-propagate . sb-c::constraint-propagate)
+                            (sb-c::fun-info-constraint-propagate-if . sb-c::constraint-propagate-if)
+                            (sb-c::fun-info-constraint-propagate-back . sb-c::constraint-propagate-back)
+                            (sb-c::fun-info-constraint-propagate-result . sb-c::constraint-propagate-result)
+                            (sb-c::fun-info-equality-constraint . sb-c::equality-constraint)
+                            (sb-c::fun-info-folder . sb-c::folder)
+                            (sb-c::fun-info-externally-checkable-type . sb-c::externally-checkable-type)
+                            (sb-c::fun-info-constants . sb-c::constants)
+                            (sb-c::fun-info-call-type-deriver . sb-c::call-type-deriver)
+                            (sb-c::fun-info-rewrite-full-call . sb-c::rewrite-full-call)
+                            (sb-c::fun-info-fold-p . sb-c::fold-p)
+                            (sb-c::fun-info-flushable . sb-c::flushable))))
               (loop for (reader . name) in otypes
                     for fn = (funcall reader fun-info)
-                    when fn collect
-                    (let ((source (find-definition-source fn)))
-                      (setf (definition-source-description source)
-                            (list name))
-                      source))))))
+                    when (functionp fn)
+                      collect (let ((source (find-definition-source fn)))
+                                (setf (definition-source-description source)
+                                      (list name))
+                                source))))))
        (:vop
         (find-vop-source name))
        (:alien-type
         (let ((loc (info :source-location type name)))
           (and loc
                (translate-source-location loc))))
+       (:alien-callback
+        (let ((cb (gethash name sb-alien::*alien-callables*)))
+          (when cb
+            (let ((index (sb-alien::alien-callback-index cb)))
+              (when (and index
+                         (array-in-bounds-p sb-alien::*alien-callback-functions* index))
+                (find-definition-source (aref sb-alien::*alien-callback-functions* index)))))))
        ((:source-transform)
         (let* ((transform-fun
-                (or (info :function :source-transform name)
-                    (and (typep name '(cons (eql setf) (cons symbol null)))
-                         (info :function :source-transform
-                                      (second name)))))
+                 (or (info :function :source-transform name)
+                     (and (typep name '(cons (eql setf) (cons symbol null)))
+                          (info :function :source-transform
+                                (second name)))))
                ;; A cons for the :source-transform is essentially the same
                ;; info that was formerly in :structure-accessor.
                (accessor (and (consp transform-fun) (cdr transform-fun))))
@@ -386,16 +513,28 @@ If an unsupported TYPE is requested, the function will return NIL.
         (let ((locations (info :source-location :declaration name)))
           (loop for (kind loc) on locations by #'cddr
                 when loc
-                collect (let ((loc (translate-source-location loc)))
-                          (setf (definition-source-description loc)
-                                ;; Copy list to ensure that user code
-                                ;; cannot mutate the original.
-                                (copy-list (ensure-list kind)))
-                          loc))))
+                  collect (let ((loc (translate-source-location loc)))
+                            (setf (definition-source-description loc)
+                                  ;; Copy list to ensure that user code
+                                  ;; cannot mutate the original.
+                                  (copy-list (ensure-list kind)))
+                            loc))))
        (t
         nil)))))
 
 (defun find-definition-source (object)
+  "Return the DEFINITION-SOURCE corresponding to the definition of OBJECT
+or NIL if there is no corresponding definition. OBJECT must be a
+PACKAGE, FUNCTION, METHOD, METHOD-COMBINATION, SB-MOP:SLOT-DEFINITION,
+STANDARD-OBJECT, STRUCTURE-OBJECT, CONDITION, CLASS, STRUCTURE-CLASS,
+or a subclass of CONDITION. An error is signalled for other types.
+
+A DEFINITION-SOURCE object is always returned for definitions that
+exist, but the source location (e.g. DEFINITION-SOURCE-PATHNAME) may
+be missing.
+
+For definitions that do not define an object (e.g. DEFVAR), use
+FIND-DEFINITION-SOURCES-BY-NAME."
   (typecase object
     ((or sb-pcl::condition-class sb-pcl::structure-class)
      (let ((classoid (sb-pcl::class-classoid object)))
@@ -455,11 +594,12 @@ If an unsupported TYPE is requested, the function will return NIL.
                (sb-di::compiled-debug-fun-compiler-debug-fun debug-fun))))
     (make-definition-source
      :pathname
-     (when (stringp (debug-source-namestring debug-source))
-       (parse-namestring (debug-source-namestring debug-source)))
+     (when (stringp (sb-c::debug-source-namestring debug-source))
+       (parse-namestring (sb-c::debug-source-namestring debug-source)))
      :character-offset
-     (if tlf
-         (elt (sb-c::debug-source-start-positions debug-source) tlf))
+     (let ((start-positions (sb-c::debug-source-start-positions debug-source)))
+       (when (and tlf (< tlf (length start-positions)))
+         (elt start-positions tlf)))
      :form-path (if tlf (list tlf))
      :form-number (handler-case (sb-di::code-location-form-number
                                  (sb-di::debug-fun-start-location debug-fun))
@@ -467,7 +607,7 @@ If an unsupported TYPE is requested, the function will return NIL.
                       (declare (ignore cond))
                       (sb-c::compiled-debug-fun-blocks
                        (sb-di::compiled-debug-fun-compiler-debug-fun debug-fun))))
-     :file-write-date (debug-source-created debug-source)
+     :file-write-date (sb-c::debug-source-created debug-source)
      :plist (sb-c::debug-source-plist debug-source))))
 
 (defun translate-source-location (location)
@@ -491,13 +631,13 @@ If an unsupported TYPE is requested, the function will return NIL.
   (function-lambda-list function))
 
 (defun function-lambda-list (function)
-  "Return the lambda list for the extended function designator FUNCTION.
-Works for special-operators, macros, simple functions, interpreted functions,
-and generic functions. Signals an error if FUNCTION is not a valid extended
-function designator.
+  "Return the lambda list of FUNCTION.
+FUNCTION must be a function object or a function name in the sense of
+VALID-FUNCTION-NAME-P. Works for special operators, macros, simple
+functions, interpreted functions, and generic functions.
 
-If the function does not have a lambda list (compiled with debug 0),
-then two values are returned: (values nil t)"
+The second return value indicates whether the lambda list could not be
+determined (e.g. because the function was compiled with DEBUG 0)."
   (cond ((and (symbolp function) (special-operator-p function))
          (function-lambda-list (info :function :ir1-convert function)))
         ((valid-function-name-p function)
@@ -507,26 +647,34 @@ then two values are returned: (values nil t)"
         ((typep function 'generic-function)
          (sb-pcl::generic-function-pretty-arglist function))
         (t
-         (let ((raw-result (%fun-lambda-list function)))
+         (let ((raw-result (%fun-lambda-list (sb-ext:unencapsulated-function function))))
            (if (eq raw-result :unknown)
                (values nil t)
                (values raw-result nil))))))
 
-(defun deftype-lambda-list (typespec-operator)
-  "Returns the lambda list of TYPESPEC-OPERATOR as first return
-value, and a flag whether the arglist could be found as second
-value."
-  (check-type typespec-operator symbol)
-  ;; Don't return a lambda-list for combinators AND,OR,NOT.
-  (let* ((f (and (info :type :kind typespec-operator)
-                 (info :type :expander typespec-operator)))
+(defun deftype-lambda-list (type-specifier-name)
+  "Returns the lambda list of TYPE-SPECIFIER-NAME as the first return
+value, and a flag whether the arglist could be found as the second
+value.
+
+TYPE-SPECIFIER-NAME must be a symbol. This function can find the
+lambda list of derived type specifiers (e.g. those defined with
+DEFTYPE) and classes with compound type specifier syntaxes (e.g. the
+class FLOAT). It returns NIL, NIL for other type specifiers (e.g. AND,
+OR, NOT) and types (e.g. LIST)."
+  (check-type type-specifier-name symbol)
+  (let* ((f (and (info :type :kind type-specifier-name)
+                 (info :type :expander type-specifier-name)))
          (f (if (listp f) (car f) f)))
     (if (functionp f)
-        (values (%fun-lambda-list f) t)
+        (let ((lambda-list (%fun-lambda-list f)))
+          (if (eq lambda-list :unknown)
+              (values nil nil)
+              (values lambda-list t)))
         (values nil nil))))
 
 (defun method-combination-lambda-list (method-combination)
-  "Return the lambda-list of METHOD-COMBINATION designator.
+  "Return the lambda list of the METHOD-COMBINATION designator.
 METHOD-COMBINATION can be a method combination object,
 or a method combination name."
   (let* ((name (etypecase method-combination
@@ -538,7 +686,7 @@ or a method combination name."
     (sb-pcl::method-combination-info-lambda-list info)))
 
 (defun function-type (function-designator)
-  "Returns the ftype of FUNCTION-DESIGNATOR, or NIL."
+  "Returns the ftype of FUNCTION-DESIGNATOR or NIL."
   (etypecase function-designator
     ((or symbol cons)
      ;; XXX: why require FBOUNDP? Would it be wrong to always report the proclaimed type?
@@ -573,6 +721,12 @@ or a method combination name."
 ;;; strategy would be to use the disassembler to find actual
 ;;; call-sites.
 
+;; FIXME[1]: this is quite clearly intended to do just about the same thing
+;;           as CTU:FIND-NAMED-CALLEES yet the two are unnecessarily different.
+;; FIXME[2]: for at least #+linkage-space we should disassemble FUNCTION
+;;           because the stored linkage indices underestimate the answer.
+;;           The gain from doing it right is that code constants overestimate
+;;           especially if >1 simple-fun is present in the code.
 (defun find-function-callees (function)
   "Return functions called by FUNCTION."
   (if (typep function 'generic-function)
@@ -583,6 +737,13 @@ or a method combination name."
                         (sb-kernel:%closure-index-ref  method-fun 0)
                         method-fun)))
       (let ((callees '()))
+        #+linkage-space
+        (dolist (index (sb-c:unpack-code-fixup-locs
+                        (sb-vm::%code-fixups (fun-code-header (sb-kernel:%fun-fun function)))))
+          (let ((name (sb-vm::linkage-addr->name index :index)))
+            (when (fboundp name)
+              (push (fdefinition name) callees))))
+        #-linkage-space
         (map-code-constants
          (fun-code-header (sb-kernel:%fun-fun function))
          (lambda (obj)
@@ -592,10 +753,14 @@ or a method combination name."
                  (push fun callees))))))
         callees)))
 
-(defun find-function-callers (function &optional (spaces '(:read-only :static
-                                                           :dynamic
-                                                           #+immobile-code :immobile)))
-  "Return functions which call FUNCTION, by searching SPACES for code objects"
+(defun find-function-callers (function &optional (spaces '(:all)))
+  ;; FIXME: :IMMOBILE-SPACE is an internal feature
+  "List functions that call FUNCTION by searching SPACES for code objects.
+This can make previously garbage objects live.
+
+SPACES should be a list of the symbols :DYNAMIC, :STATIC, :READ-ONLY,
+or :IMMOBILE on `#+IMMOBILE-SPACE`. The shorthand (:ALL) is also
+accepted."
   (let ((referrers '()))
     (map-caller-code-components
      function
@@ -608,37 +773,82 @@ or a method combination name."
 ;;; XREF facility
 
 #-(and system-tlabs (not mark-region-gc))
-(defun collect-xref (wanted-kind wanted-name)
-  (let ((result '()))
-    (sb-c:map-simple-funs
-     (lambda (name fun)
-       (binding* ((xrefs (%simple-fun-xrefs fun) :exit-if-null))
-         (sb-c:map-packed-xref-data
-          (lambda (xref-kind xref-name xref-form-number)
-            (when (and (eq xref-kind wanted-kind)
-                       (equal xref-name wanted-name))
-              (let ((source-location (find-function-definition-source fun)))
-                ;; Use the more accurate source path from the xref
-                ;; entry.
-                (setf (definition-source-form-number source-location)
-                      xref-form-number)
-                (let ((name (cond ((sb-c::transform-p name)
-                                   (let ((fun-name (%fun-name fun)))
-                                     (append (if (consp fun-name)
-                                                 fun-name
-                                                 (list fun-name))
-                                             (let* ((type (sb-c::transform-type name))
-                                                    (type-spec (type-specifier type)))
-                                               (and (sb-kernel:fun-type-p type)
-                                                    (list (second type-spec)))))))
-                                  ((sb-c::vop-info-p name)
-                                   (list 'sb-c:define-vop
-                                         (sb-c::vop-info-name name)))
-                                  (t
-                                   name))))
-                  (push (cons name source-location) result)))))
-          xrefs))))
-    result))
+(progn
+  (labels ((functoid-simple-fun (functoid)
+             ;; looks like this is supposed to ignore INTERPRETED-FUNCTION ?
+             (typecase functoid
+               (simple-fun functoid)
+               (closure
+                (let ((fun (%closure-fun functoid)))
+                  (if (and (eq (%fun-name fun) 'sb-impl::encapsulation))
+                      (functoid-simple-fun
+                       (sb-impl::encapsulation-info-definition
+                        (sb-impl::encapsulation-info functoid)))
+                      fun))))))
+    (defun map-simple-funs (function)
+      (let ((function (%coerce-callable-to-fun function)))
+        (labels ((process (name value)
+                   (awhen (functoid-simple-fun value)
+                     (funcall function name it))))
+          (call-with-each-globaldb-name
+           (lambda (name)
+             ;; Methods are processed with their generic function
+             (unless (typep name '(cons (member sb-pcl::slow-method sb-pcl::fast-method)))
+               (let ((f (or (and (symbolp name) (macro-function name))
+                            (and (legal-fun-name-p name) (fboundp name)))))
+                 (typecase f
+                   (generic-function
+                    (loop for method in (sb-mop:generic-function-methods f)
+                          for fun = (sb-pcl::safe-method-fast-function method)
+                          when fun do (process (sb-kernel:%fun-name fun) fun)))
+                   (function
+                    (process name f)))))
+             #+sb-xref-for-internals
+             (let ((info (info :function :info name)))
+               (when info
+                 (loop for transform in (sb-c::fun-info-transforms info)
+                       for fun = (sb-c::transform-function transform)
+                       ;; Defined using :defun-only and a later %deftransform.
+                       unless (symbolp fun)
+                       do (process transform fun))))))
+          #+sb-xref-for-internals
+          (sb-int:dohash ((name vop) sb-c::*backend-template-names*)
+            (declare (ignore name))
+            (let ((fun (sb-c::vop-info-generator-function vop)))
+              (when fun
+                (process vop fun))))))))
+  (defun collect-xref (wanted-kind wanted-name)
+    (let ((result '()))
+      (map-simple-funs
+       (lambda (name fun)
+         (binding* ((xrefs (%simple-fun-xrefs fun) :exit-if-null))
+           (sb-c:map-packed-xref-data
+            (lambda (xref-kind xref-name xref-form-number)
+              (when (and (eq xref-kind wanted-kind)
+                         (equal xref-name wanted-name))
+                (let ((source-location (find-function-definition-source fun)))
+                  ;; Use the more accurate source path from the xref
+                  ;; entry.
+                  (setf (definition-source-form-number source-location)
+                        xref-form-number)
+                  (let ((name (typecase name
+                                (sb-c::transform
+                                 (let ((fun-name (%fun-name fun)))
+                                   (append (if (consp fun-name)
+                                               fun-name
+                                               (list fun-name))
+                                           (let* ((type (sb-c::transform-type name))
+                                                  (type-spec (type-specifier type)))
+                                             (and (sb-kernel:fun-type-p type)
+                                                  (list (second type-spec)))))))
+                                (sb-c::vop-info
+                                 (list 'sb-c:define-vop
+                                       (sb-c::vop-info-name name)))
+                                (t
+                                 name))))
+                    (push (cons name source-location) result)))))
+            xrefs))))
+      result)))
 
 #+(and system-tlabs (not mark-region-gc))
 (progn
@@ -719,47 +929,45 @@ or a method combination name."
       result)))))
 
 (defun who-calls (function-name)
-  "Use the xref facility to search for source locations where the
-global function named FUNCTION-NAME is called. Returns a list of
-function name, definition-source pairs."
+  "Find the source locations where the global function FUNCTION-NAME is
+called, and return them as an alist of function or macro name,
+DEFINITION-SOURCE pairs."
   (collect-xref :calls function-name))
 
 (defun who-binds (symbol)
-  "Use the xref facility to search for source locations where the
-special variable SYMBOL is rebound. Returns a list of function name,
-definition-source pairs."
+  "Find the source locations where the special variable SYMBOL is bound,
+and return them as an alist of function or macro name,
+DEFINITION-SOURCE pairs."
   (collect-xref :binds symbol))
 
 (defun who-references (symbol)
-  "Use the xref facility to search for source locations where the
-special variable or constant SYMBOL is read. Returns a list of function
-name, definition-source pairs."
+  "Find the source locations where the special variable SYMBOL is read,
+and return them as an alist of function or macro name,
+DEFINITION-SOURCE pairs."
   (collect-xref :references symbol))
 
 (defun who-sets (symbol)
-  "Use the xref facility to search for source locations where the
-special variable SYMBOL is written to. Returns a list of function name,
-definition-source pairs."
+  "Find the source locations where the special variable SYMBOL is set,
+and return them as an alist of function or macro name,
+DEFINITION-SOURCE pairs."
   (collect-xref :sets symbol))
 
 (defun who-macroexpands (macro-name)
-  "Use the xref facility to search for source locations where the
-macro MACRO-NAME is expanded. Returns a list of function name,
-definition-source pairs."
+  "Find the source locations where the macro MACRO-NAME is expanded, and
+return them as an alist of function or macro name, DEFINITION-SOURCE
+pairs."
   (collect-xref :macroexpands macro-name))
 
 (defun who-specializes-directly (class-designator)
-  "Search for source locations of methods directly specializing on
-CLASS-DESIGNATOR. Returns an alist of method name, definition-source
-pairs.
+  "Find the source locations of methods directly specializing on
+CLASS-DESIGNATOR, and return them as an alist of generic function
+name, DEFINITION-SOURCE pairs.
 
 A method matches the criterion either if it specializes on the same
-class as CLASS-DESIGNATOR designates (this includes CLASS-EQ
-specializers), or if it eql-specializes on an instance of the
-designated class.
+class as CLASS-DESIGNATOR designates, or if it eql-specializes on an
+instance of the designated class.
 
-Experimental.
-"
+Experimental."
   (let ((class (canonicalize-class-designator class-designator)))
     (unless class
       (return-from who-specializes-directly nil))
@@ -782,17 +990,17 @@ Experimental.
                 result))))
 
 (defun who-specializes-generally (class-designator)
-  "Search for source locations of methods specializing on
-CLASS-DESIGNATOR, or a subclass of it. Returns an alist of method
-name, definition-source pairs.
+  "Find the source locations of methods specializing on
+CLASS-DESIGNATOR or a subclass of it, and return them as an alist of
+generic function name, DEFINITION-SOURCE pairs.
+DEFINITION-SOURCE-DESCRIPTION identifies the method.
 
 A method matches the criterion either if it specializes on the
 designated class itself or a subclass of it (this includes CLASS-EQ
 specializers), or if it eql-specializes on an instance of the
 designated class or a subclass of it.
 
-Experimental.
-"
+Experimental."
   (let ((class (canonicalize-class-designator class-designator)))
     (unless class
       (return-from who-specializes-generally nil))
@@ -844,12 +1052,12 @@ Experimental.
           1)))
 
 (defun allocation-information (object)
-  "Returns information about the allocation of OBJECT. Primary return value
-indicates the general type of allocation: :IMMEDIATE, :HEAP, :STACK,
-or :FOREIGN.
+  "Returns information about the allocation of OBJECT. The primary return
+value indicates the general type of allocation: :IMMEDIATE, :HEAP,
+:STACK, or :FOREIGN.
 
-Possible secondary return value provides additional information about the
-allocation.
+Non-NIL secondary return values provide additional information about
+the allocation.
 
 For :HEAP objects the secondary value is a plist:
 
@@ -857,7 +1065,7 @@ For :HEAP objects the secondary value is a plist:
     Indicates the heap segment the object is allocated in.
 
   :GENERATION
-    Is the current generation of the object: 0 for nursery, 6 for pseudo-static
+    The current generation of the object: 0 for nursery, 6 for pseudo-static
     generation loaded from core. (GENCGC and :SPACE :DYNAMIC only.)
 
   :LARGE
@@ -866,13 +1074,13 @@ For :HEAP objects the secondary value is a plist:
 
   :BOXED
     Indicates that the object is allocated in a boxed region. Unboxed
-    allocation is used for eg. specialized arrays after they have survived one
+    allocation is used for e.g. specialized arrays after they have survived one
     collection. (GENCGC and :SPACE :DYNAMIC only.)
 
   :PINNED
     Indicates that the page(s) on which the object resides are kept live due
     to conservative references. Note that object may reside on a pinned page
-    even if :PINNED in NIL if the GC has not had the need to mark the the page
+    even if :PINNED is NIL if the GC has not had the need to mark the page
     as pinned. (GENCGC and :SPACE :DYNAMIC only.)
 
   :WRITE-PROTECTED
@@ -881,11 +1089,11 @@ For :HEAP objects the secondary value is a plist:
     the last GC of its generation. (GENCGC and :SPACE :DYNAMIC only.)
 
   :PAGE
-    The index of the page the object resides on. (GENGC and :SPACE :DYNAMIC
+    The index of the page the object resides on. (GENCGC and :SPACE :DYNAMIC
     only.)
 
-For :STACK objects secondary value is the thread on whose stack the object is
-allocated.
+For :STACK objects, the secondary value is the thread on whose stack
+the object is allocated.
 
 Expected use-cases include introspection to gain insight into allocation and
 GC behaviour and restricting memoization to heap-allocated arguments.
@@ -943,17 +1151,17 @@ Experimental: interface subject to change."
 Returns OBJECT.
 
 If SIMPLE is true (default is NIL), elides those pointers that are not
-notionally part of certain built-in objects, but backpointers to a
-conceptual parent: eg. elides the pointer from a SYMBOL to the
+notionally part of certain built-in objects but backpointers to a
+conceptual parent: e.g. elides the pointer from a SYMBOL to the
 corresponding PACKAGE.
 
 If EXT is true (default is T), includes some pointers that are not
-actually contained in the object, but found in certain well-known
+actually contained in the object but found in certain well-known
 indirect containers: FDEFINITIONs, EQL specializers, classes, and
 thread-local symbol values in other threads fall into this category.
 
-NOTE: calling MAP-ROOT with a THREAD does not currently map over
-conservative roots from the thread registers and interrupt contexts.
+> _Note_: calling MAP-ROOT with a THREAD does not currently map over
+> conservative roots from the thread registers and interrupt contexts.
 
 Experimental: interface subject to change."
   (when (typep object '(or bignum float sb-sys:system-area-pointer

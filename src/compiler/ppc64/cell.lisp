@@ -21,25 +21,24 @@
 ;;; to pre-check for NIL.
 
 (defun read-symbol-slot (slot symbol result)
-  (let ((null-label (gen-label))
-        (done-label (gen-label)))
+  (assemble ()
     (inst cmpld symbol null-tn)
     (inst beq null-label)
     (loadw result symbol slot other-pointer-lowtag)
     (inst b done-label)
-    (emit-label null-label)
+    NULL-LABEL
     ;; This is a very un-memorable bit of fudge factor magic
     ;; that I have to re-figure-out every time I need it.
     ;; Some sort of abstraction might be nice. Or not.
     (loadw result symbol (1- slot) list-pointer-lowtag)
-    (emit-label done-label)))
+    DONE-LABEL))
 
 (define-vop (slot)
   (:args (object :scs (descriptor-reg)))
   (:info name offset lowtag)
   (:results (result :scs (descriptor-reg any-reg)))
   (:generator 1
-    (cond ((member name '(symbol-%info %symbol-fdefn))
+    (cond ((member name '(symbol-%info %symbol-fdefn symbol-name))
            (read-symbol-slot offset object result))
           (t
            (loadw result object offset lowtag)))))
@@ -49,28 +48,16 @@
   (:results (result :scs (unsigned-reg)))
   (:result-types positive-fixnum)
   (:translate symbol-package-id)
-  (:policy :fast-safe)
   (:generator 5
    (inst cmpld symbol null-tn)
    ;; This loads "random" bits if SYMBOL is NIL, but since RESULT is non-descriptor
    ;; there is no harm. We check for NULL and move a constant to the result if so.
    ;; ASSUMPTION: symbol-package-bits = 16
-   (inst lhz result symbol (+ (ash symbol-name-slot word-shift)
-                              (- other-pointer-lowtag)
-                              #+little-endian 6))
+   (inst lhz result symbol (- #+big-endian 4 #+little-endian 2
+                              other-pointer-lowtag))
    (inst bne done)
-   (inst lr result 1) ; SB-IMPL::+PACKAGE-ID-LISP+
+   (inst lr result sb-fasl::+package-id-lisp+)
    DONE))
-(define-vop ()
-  (:args (symbol :scs (descriptor-reg)))
-  (:results (result :scs (descriptor-reg)))
-  (:translate symbol-name)
-  (:policy :fast-safe)
-  (:temporary (:sc non-descriptor-reg :offset nl3-offset) pa-flag)
-  (:generator 2
-   (pseudo-atomic (pa-flag :sync nil)
-     (read-symbol-slot symbol-name-slot symbol result)
-     (inst rldicl result result 0 sb-impl::package-id-bits))))
 
 (define-vop (set-slot)
   (:args (object :scs (descriptor-reg))
@@ -79,7 +66,7 @@
   (:temporary (:scs (non-descriptor-reg)) t1)
   (:vop-var vop)
   (:generator 1
-    (emit-gengc-barrier object nil (list t1) (vop-nth-arg 1 vop) value name)
+    (emit-gengc-barrier object nil (list t1) (vop-nth-arg 1 vop) name)
     (storew value object offset lowtag)))
 
 (define-vop (compare-and-swap-slot)
@@ -92,7 +79,7 @@
   (:results (result :scs (descriptor-reg) :from :load))
   (:vop-var vop)
   (:generator 5
-    (emit-gengc-barrier object nil (list temp) (vop-nth-arg 2 vop) new)
+    (emit-gengc-barrier object nil (list temp) (vop-nth-arg 2 vop))
     (inst sync)
     (inst li temp (- (* offset n-word-bytes) lowtag))
     LOOP
@@ -114,10 +101,9 @@
          (new :scs (descriptor-reg any-reg)))
   (:temporary (:sc non-descriptor-reg) temp)
   (:results (result :scs (descriptor-reg any-reg) :from :load))
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 15
-    (emit-gengc-barrier symbol nil (list temp) (vop-nth-arg 2 vop) new)
+    (emit-gengc-barrier symbol nil (list temp) (vop-nth-arg 2 vop))
     (inst sync)
     (load-tls-index temp symbol)
     ;; Thread-local area, no synchronization needed.
@@ -151,7 +137,6 @@
 (define-vop (checked-cell-ref)
   (:args (object :scs (descriptor-reg) :target obj-temp))
   (:results (value :scs (descriptor-reg any-reg)))
-  (:policy :fast-safe)
   (:vop-var vop)
   (:save-p :compute-only)
   (:temporary (:scs (descriptor-reg) :from (:argument 0)) obj-temp))
@@ -201,14 +186,13 @@
     (inst stdx value thread-base-tn tls-slot)
     (inst b DONE)
     GLOBAL-VALUE
-    (emit-gengc-barrier symbol nil (list tls-slot) (vop-nth-arg 1 vop) value)
+    (emit-gengc-barrier symbol nil (list tls-slot) (vop-nth-arg 1 vop))
     (storew value symbol symbol-value-slot other-pointer-lowtag)
     DONE))
 
 ;; With Symbol-Value, we check that the value isn't the trap object.
 (define-vop (symbol-value)
   (:translate symbol-value)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg) :to (:result 1)))
   (:results (value :scs (descriptor-reg any-reg)))
   (:vop-var vop)
@@ -256,7 +240,6 @@
   (:args (object :scs (descriptor-reg)))
   (:conditional)
   (:info target not-p)
-  (:policy :fast-safe)
   (:temporary (:scs (descriptor-reg)) value)
   (:translate boundp)
   (:generator 9
@@ -277,7 +260,6 @@
 ;;; there's no reason that NIL couldn't always have had a wired hash.
 ;;; It doesn't depend on 4 bytes of NIL's address being 0.
 (define-vop (symbol-hash)
-  (:policy :fast-safe)
   (:translate symbol-hash)
   (:args (symbol :scs (descriptor-reg)))
   (:results (res :scs (unsigned-reg)))
@@ -315,12 +297,50 @@
 
 ;;;; Fdefinition (fdefn) objects.
 
-(define-vop (untagged-fdefn-fun cell-ref) ; does not translate anything
-  (:variant fdefn-fun-slot 0))
+#+sb-xc-host ; not needed post-build
+(macrolet ((gcbar () '(emit-gengc-barrier object nil (list temp))))
+(define-vop (set-fname-linkage-index)
+  (:args (object :scs (descriptor-reg))
+         (index :scs (unsigned-reg))
+         (linkage-cell :scs (sap-reg))
+         (linkage-val :scs (unsigned-reg)))
+  (:temporary (:sc unsigned-reg) temp)
+  (:vop-var vop)
+  (:generator 1
+    (gcbar)
+    (loadw temp object symbol-hash-slot other-pointer-lowtag)
+    (inst or temp temp index)
+    (storew temp object symbol-hash-slot other-pointer-lowtag)
+    (inst std linkage-val linkage-cell 0)))
+(define-vop (set-fname-fun)
+  (:args (object :scs (descriptor-reg))
+         (function :scs (descriptor-reg))
+         (linkage-cell :scs (sap-reg))
+         (linkage-val :scs (unsigned-reg immediate)))
+  (:temporary (:sc unsigned-reg) temp)
+  (:vop-var vop)
+  (:generator 1
+    (gcbar)
+    (storew function object fdefn-fun-slot other-pointer-lowtag)
+    (unless (and (sc-is linkage-val immediate) (zerop (tn-value linkage-val)))
+      (inst std linkage-val linkage-cell 0)))))
+
+(define-vop (fdefn-fun) ; This vop works on symbols and fdefns
+  (:args (fdefn :scs (descriptor-reg)))
+  (:results (result :scs (descriptor-reg)))
+  (:translate fdefn-fun)
+  (:generator 2
+    (inst cmpd fdefn null-tn)
+    (inst beq NOPE)
+    (loadw result fdefn fdefn-fun-slot other-pointer-lowtag)
+    (inst cmpdi result 0)
+    (inst bne done)
+    NOPE
+    (move result null-tn)
+    DONE))
 
 (define-vop (safe-fdefn-fun)
   (:translate safe-fdefn-fun)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg) :target obj-temp))
   (:results (value :scs (descriptor-reg any-reg)))
   (:vop-var vop)
@@ -329,63 +349,9 @@
   (:generator 10
     (move obj-temp object)
     (loadw value obj-temp fdefn-fun-slot other-pointer-lowtag)
-    (inst cmpd value null-tn)
+    (inst cmpdi value 0)
     (let ((err-lab (generate-error-code vop 'undefined-fun-error obj-temp)))
       (inst beq err-lab))))
-;;; We need the ordinary safe-fdefn-fun *and* the untagged one. The tagged vop
-;;; translates calls which store and pass fdefns as objects:
-;;;  - a readtable can map a character to an fdefn (or a function)
-;;;  - handler clusters can bind a condition to an fdefn (or function)
-;;;  - maybe more
-;;; Those uses want the lazy lookup aspect while being faster than symbol-function.
-;;; References within code never manipulate the fdefn as an object.
-;;; Luckily there is no ambiguity in the undefined-fun trap when it receives
-;;; an integer in a descriptor register: it's a "stealth mode" fdefn.
-(define-vop (safe-untagged-fdefn-fun) ; does not translate anything
-  (:policy :fast-safe)
-  ;; I've given up on the idea that untagged fdefns shall only be loaded into fdefn-tn.
-  ;; Because of error handling, the GC has to allow them to be seen anywhere,
-  ;; conservatively not touching the bits.
-  (:args (object :scs (descriptor-reg) :target obj-temp))
-  (:results (value :scs (descriptor-reg any-reg)))
-  (:vop-var vop)
-  (:save-p :compute-only)
-  (:temporary (:scs (descriptor-reg) :from (:argument 0)) obj-temp)
-  (:generator 10
-    (move obj-temp object)
-    (loadw value obj-temp fdefn-fun-slot 0)
-    (inst cmpd value null-tn)
-    (let ((err-lab (generate-error-code vop 'undefined-fun-error obj-temp)))
-      (inst beq err-lab))))
-
-(define-vop (set-fdefn-fun)
-  (:policy :fast-safe)
-  (:args (function :scs (descriptor-reg))
-         (fdefn :scs (descriptor-reg)))
-  (:temporary (:scs (interior-reg)) lip)
-  (:temporary (:scs (non-descriptor-reg)) type)
-  (:generator 38
-    (emit-gengc-barrier fdefn nil (list type))
-    (load-type type function (- fun-pointer-lowtag))
-    (inst cmpdi type simple-fun-widetag)
-    ;;(inst mr lip function)
-    (inst addi lip function
-          (- (ash simple-fun-insts-offset word-shift) fun-pointer-lowtag))
-    (inst beq SIMPLE)
-    (inst addi lip null-tn (make-fixup 'closure-tramp :assembly-routine*))
-    SIMPLE
-    (storew lip fdefn fdefn-raw-addr-slot other-pointer-lowtag)
-    (storew function fdefn fdefn-fun-slot other-pointer-lowtag)))
-
-(define-vop (fdefn-makunbound)
-  (:policy :fast-safe)
-  (:translate fdefn-makunbound)
-  (:args (fdefn :scs (descriptor-reg)))
-  (:temporary (:scs (non-descriptor-reg)) temp)
-  (:generator 38
-    (storew null-tn fdefn fdefn-fun-slot other-pointer-lowtag)
-    (inst addi temp null-tn (make-fixup 'undefined-tramp :assembly-routine*))
-    (storew temp fdefn fdefn-raw-addr-slot other-pointer-lowtag)))
 
 ;;;; Binding and Unbinding.
 
@@ -494,7 +460,6 @@
 ;;;; Instance hackery:
 
 (define-vop ()
-  (:policy :fast-safe)
   (:translate %instance-length)
   (:args (struct :scs (descriptor-reg)))
   (:results (res :scs (unsigned-reg)))
@@ -504,19 +469,16 @@
     (inst srwi res res instance-length-shift)))
 
 (define-vop (instance-index-ref word-index-ref)
-  (:policy :fast-safe)
   (:translate %instance-ref)
   (:variant instance-slots-offset instance-pointer-lowtag)
   (:arg-types instance positive-fixnum))
 
 (define-vop (instance-index-set descriptor-word-index-set)
-  (:policy :fast-safe)
   (:translate %instance-set)
   (:variant instance-slots-offset instance-pointer-lowtag)
   (:arg-types instance positive-fixnum *))
 
 (define-vop (%instance-cas word-index-cas)
-  (:policy :fast-safe)
   (:translate %instance-cas)
   (:variant instance-slots-offset instance-pointer-lowtag)
   (:arg-types instance tagged-num * *))
@@ -530,38 +492,25 @@
   (:result-types unsigned-num)
   (:translate %raw-instance-cas/word))
 
+(define-vop (%raw-instance-cas/signed-word %instance-cas)
+  (:args (object)
+         (index)
+         (old-value :scs (signed-reg))
+         (new-value :scs (signed-reg)))
+  (:arg-types * tagged-num signed-num signed-num)
+  (:results (result :scs (signed-reg) :from :load))
+  (:result-types signed-num)
+  (:translate %raw-instance-cas/signed-word))
+
 
 ;;;; Code object frobbing.
 
-(define-vop (code-header-ref+tag)
-  (:args (object :scs (descriptor-reg))
-         (index :scs (any-reg)))
-  (:arg-types * tagged-num)
-  (:info implied-lowtag)
-  ;; conservative_root_p() in gencgc treats untagged pointers to fdefns
-  ;; as implicitly pinned. It has to be in a boxed register.
-  (:results (value :scs (descriptor-reg)))
-  (:policy :fast-safe)
-  (:temporary (:scs (non-descriptor-reg)) temp)
-  (:generator 2
-    ;; ASSUMPTION: N-FIXNUM-TAG-BITS = 3
-    (inst addi temp index (- other-pointer-lowtag))
-    (inst ldx value object temp)
-    (unless (zerop implied-lowtag)
-      (inst ori value value implied-lowtag))))
-
-#-sb-xc-host
-(defun code-header-ref (code index)
-  (declare (index index))
-  (binding* (((start count) (code-header-fdefn-range code))
-             (end (+ start count)))
-    (values (if (and (>= index start) (< index end))
-                (%primitive code-header-ref+tag code index other-pointer-lowtag)
-                (%primitive code-header-ref+tag code index 0)))))
+(define-vop (code-header-ref word-index-ref)
+  (:translate code-header-ref)
+  (:variant 0 other-pointer-lowtag))
 
 (define-vop (code-header-set)
   (:translate code-header-set)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg))
          (value :scs (any-reg descriptor-reg)))
@@ -569,13 +518,11 @@
   (:temporary (:scs (non-descriptor-reg)) temp card)
   (:temporary (:sc non-descriptor-reg :offset nl3-offset) pa-flag)
   (:generator 10
-    ;; Load mark table base
-    (inst ld temp thread-base-tn (ash thread-card-table-slot word-shift))
     (pseudo-atomic (pa-flag)
       ;; Compute card mark index
       (inst rldicl card object (- 64 gencgc-card-shift) (make-fixup nil :card-table-index-mask))
       ;; Touch the card mark byte.
-      (inst stbx thread-base-tn temp card) ; THREAD-TN's low byte is 0
+      (inst stbx thread-base-tn card-table-base-tn card) ; THREAD-TN's low byte is 0
       ;; set 'written' flag in the code header
       ;; If two threads get here at the same time, they'll write the same byte.
       (let ((byte (- #+big-endian 4 #+little-endian 3 other-pointer-lowtag)))
@@ -595,14 +542,12 @@
 (macrolet ((def (suffix sc primtype)
              `(progn
                 (define-vop (,(symbolicate "%RAW-INSTANCE-REF/" suffix) word-index-ref)
-                  (:policy :fast-safe)
                   (:translate ,(symbolicate "%RAW-INSTANCE-REF/" suffix))
                   (:variant instance-slots-offset instance-pointer-lowtag)
                   (:arg-types instance positive-fixnum)
                   (:results (value :scs (,sc)))
                   (:result-types ,primtype))
                 (define-vop (,(symbolicate "%RAW-INSTANCE-SET/" suffix) word-index-set)
-                  (:policy :fast-safe)
                   (:translate ,(symbolicate "%RAW-INSTANCE-SET/" suffix))
                   (:variant instance-slots-offset instance-pointer-lowtag)
                   (:arg-types instance positive-fixnum ,primtype)
@@ -612,7 +557,6 @@
 
 (define-vop (raw-instance-atomic-incf/word)
   (:translate %raw-instance-atomic-incf/word)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg)) ; FIXME: allow immediate
          (diff :scs (unsigned-reg)))
@@ -638,7 +582,6 @@
 
 (define-vop ()
   (:translate %raw-instance-ref/single)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg)))
   (:arg-types * positive-fixnum)
@@ -653,7 +596,6 @@
 
 (define-vop ()
   (:translate %raw-instance-set/single)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg))
          (value :scs (single-reg)))
@@ -667,7 +609,6 @@
 
 (define-vop ()
   (:translate %raw-instance-ref/double)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg)))
   (:arg-types * positive-fixnum)
@@ -682,7 +623,6 @@
 
 (define-vop ()
   (:translate %raw-instance-set/double)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg))
          (value :scs (double-reg)))
@@ -696,7 +636,6 @@
 
 (define-vop ()
   (:translate %raw-instance-ref/complex-single)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg)))
   (:arg-types * positive-fixnum)
@@ -713,7 +652,6 @@
 
 (define-vop ()
   (:translate %raw-instance-set/complex-single)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg))
          (value :scs (complex-single-reg)))
@@ -729,7 +667,6 @@
 
 (define-vop ()
   (:translate %raw-instance-ref/complex-double)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg)))
   (:arg-types * positive-fixnum)
@@ -746,7 +683,6 @@
 
 (define-vop ()
   (:translate %raw-instance-set/complex-double)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg))
          (value :scs (complex-double-reg)))

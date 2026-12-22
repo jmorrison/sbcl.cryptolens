@@ -62,7 +62,6 @@
   instance)
 
 (defglobal **typecheck-cache** (make-hash-table :test #'equal :synchronized t))
-(defvar *typecheck-stack* nil)
 
 (defun generate-slotd-typecheck (slotd info)
   (let* ((type (slot-definition-type slotd))
@@ -283,7 +282,7 @@
   (let ((methods (mapcan (lambda (call)
                            (if (consp call)
                                (copy-list (compute-applicable-methods
-                                           (gdefinition (car call))
+                                           (fdefinition (car call))
                                            (cdr call)))
                                (list call)))
                          call-list))

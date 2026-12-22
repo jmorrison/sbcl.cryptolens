@@ -17,10 +17,10 @@
 ;;; is T if the integer can be positive (negative) and NIL if not.
 ;;; Zero counts as positive.
 (defun integer-type-length (type)
-  (if (and (numeric-type-p type)
+  (if (and (numeric-union-type-p type)
            (eq (numeric-type-class type) 'integer))
-      (let ((min (numeric-type-low type))
-            (max (numeric-type-high type)))
+      (let ((min (numeric-union-type-low type))
+            (max (numeric-union-type-high type)))
         (values (and min max (max (integer-length min) (integer-length max)))
                 (or (null max) (not (minusp max)))
                 (or (null min) (minusp min))
@@ -156,23 +156,24 @@
               (cond ((and (null x-len) (null y-len))
                      (specifier-type 'unsigned-byte))
                     ((null x-len)
-                     (specifier-type `(unsigned-byte* ,y-len)))
+                     (make-numeric-type 'unsigned-byte y-len))
                     ((null y-len)
-                     (specifier-type `(unsigned-byte* ,x-len)))
+                     (make-numeric-type 'unsigned-byte x-len))
                     (t
                      (multiple-value-bind (low high)
                          (logand-derive-unsigned-bounds x y)
-                       (specifier-type `(integer ,low ,high)))))
+                       (make-numeric-type 'integer low high))))
               ;; X is positive, but Y might be negative.
               (cond ((and x-len y-low y-high (< y-high 0))
                      (multiple-value-bind (low high)
                          (let ((len (max x-len y-len)))
-                           (logand-derive-unsigned-bounds x (make-numeric-type :class 'integer
-                                                                               :low (ldb (byte len 0) y-low)
-                                                                               :high (ldb (byte len 0) y-high))))
-                       (specifier-type `(integer ,low ,high))))
+                           (logand-derive-unsigned-bounds x
+                                                          (make-numeric-type 'integer
+                                                                             (ldb (byte len 0) y-low)
+                                                                             (ldb (byte len 0) y-high))))
+                       (make-numeric-type 'integer low high)))
                     (x-high
-                     (specifier-type `(integer 0 ,x-high)))
+                     (make-numeric-type 'integer 0 x-high))
                     (t
                      (specifier-type 'unsigned-byte))))
           ;; X might be negative.
@@ -181,23 +182,22 @@
               (cond ((and y-len x-low x-high (< x-high 0))
                      (multiple-value-bind (low high)
                          (let ((len (max x-len y-len)))
-                           (logand-derive-unsigned-bounds y (make-numeric-type :class 'integer
-                                                                               :low (ldb (byte len 0) x-low)
-                                                                               :high (ldb (byte len 0) x-high))))
-                       (specifier-type `(integer ,low ,high))))
+                           (logand-derive-unsigned-bounds y (make-numeric-type 'integer
+                                                                               (ldb (byte len 0) x-low)
+                                                                               (ldb (byte len 0) x-high))))
+                       (make-numeric-type 'integer low high)))
                     (y-high
-                     (specifier-type `(integer 0 ,y-high)))
+                     (make-numeric-type 'integer 0 y-high))
                     (t
                      (specifier-type 'unsigned-byte)))
               ;; Either might be negative.
               (cond ((and x-low y-low)
-                     (specifier-type `(integer ,(zeroes (integer-length (min x-low y-low)))
-                                               ,(if (and x-high y-high)
-                                                    (max x-high y-high -1)
-                                                    '*))))
+                     (make-numeric-type 'integer
+                                        (zeroes (integer-length (min x-low y-low)))
+                                        (and x-high y-high
+                                             (max x-high y-high -1))))
                     ((and x-high y-high)
-                     (specifier-type `(integer *
-                                               ,(max x-high y-high -1))))
+                     (make-numeric-type 'integer nil (max x-high y-high -1)))
                     (t
                      (if (and (not y-pos)
                               (not x-pos))
@@ -238,9 +238,9 @@
         (cond ((and x-len y-len)
                (multiple-value-bind (low high)
                    (logior-derive-unsigned-bounds x y)
-                 (specifier-type `(integer ,low ,high))))
+                 (make-numeric-type 'integer low high)))
               (t
-               (specifier-type `(integer ,(max y-low x-low))))))
+               (make-numeric-type 'integer (max y-low x-low)))))
        ((not x-pos)
         ;; X must be negative.
         (if (not y-pos)
@@ -248,62 +248,68 @@
             ;; and be the same length or shorter than the smaller.
             (if (and x-len y-len)
                 ;; It's bounded.
-                (specifier-type `(integer ,(ash -1 (min x-len y-len)) -1))
+                (make-numeric-type 'integer (ash -1 (min x-len y-len)) -1)
                 ;; It's unbounded.
                 (specifier-type '(integer * -1)))
             ;; X is negative, but we don't know about Y. The result
             ;; will be negative, but no more negative than X.
-            (specifier-type
-             `(integer ,(or x-low '*)
-                       -1))))
+            (make-numeric-type 'integer x-low -1)))
        (t
         ;; X might be either positive or negative.
-        (cond ((not y-pos)
-               ;; But Y is negative. The result will be negative.
-               (specifier-type
-                `(integer ,(or y-low '*)
-                          -1)))
-              ((and y-low
-                    (> y-low 0))
-               (specifier-type `(or (integer ,(or x-low '*) -1)
-                                    ,(if (and x-high
-                                              y-len)
-                                         (multiple-value-bind (low high)
-                                             (logior-derive-unsigned-bounds (specifier-type `(integer 0 ,x-high))
-                                                                            y)
-                                           `(integer ,low ,high))
-                                         `(integer ,y-low)))))
-              ((and x-low
-                    (> x-low 0))
-               (specifier-type `(or (integer ,(or y-low '*) -1)
-                                    ,(if (and y-high
-                                              x-len)
-                                         (multiple-value-bind (low high)
-                                             (logior-derive-unsigned-bounds (specifier-type `(integer 0 ,y-high))
-                                                                            x)
-                                           `(integer ,low ,high))
-                                         `(integer ,x-low)))))
-              (t
-               (let ((type
-                       (cond ((and x-len y-len)
-                              (specifier-type `(integer ,(min x-low y-low)
-                                                        ,(nth-value 1 (logior-derive-unsigned-bounds x y)))))
-                             ((and x-high y-high)
-                              (specifier-type `(integer * ,(nth-value 1 (logior-derive-unsigned-bounds x y)))))
-                             (t
-                              (specifier-type 'integer)))))
-                 (flet ((contains-zero (low high)
-                          (cond ((and low high)
-                                 (<= low 0 high))
-                                (low
-                                 (<= low 0))
-                                (high
-                                 (>= high 0))
-                                (t))))
-                   (if (and (contains-zero x-low x-high)
-                            (contains-zero y-low y-high))
-                       type
-                       (type-intersection type (specifier-type '(and integer (not (eql 0)))))))))))))))
+        (flet ((add-one (a-low b-low b-high)
+                 ;; Add one to a negative low power of two bound if
+                 ;; there are some bits set in the second parameter.
+                 (if (or (>= a-low 0)
+                         (not b-high)
+                         (<= b-low 0 b-high))
+                     a-low
+                     (let* ((length (integer-length a-low))
+                            (expt (expt 2 length)))
+                       (if (and (= a-low (- expt))
+                                (> b-low a-low)
+                                (< b-high (1- expt)))
+                           (if (= b-low b-high)
+                               (logior a-low b-low)
+                               (1+ a-low))
+                           a-low)))))
+          (cond ((not y-pos)
+                 ;; But Y is negative. The result will be negative.
+                 (make-numeric-type 'integer y-low -1))
+                ((and y-low
+                      (> y-low 0))
+                 (type-union (make-numeric-type 'integer (and x-low
+                                                              (add-one x-low y-low y-high))
+                                                -1)
+                             (if (and x-high
+                                      y-len)
+                                 (multiple-value-bind (low high)
+                                     (logior-derive-unsigned-bounds (make-numeric-type 'integer 0 x-high)
+                                                                    y)
+                                   (make-numeric-type 'integer low high))
+                                 (make-numeric-type 'integer y-low))))
+                ((and x-low
+                      (> x-low 0))
+                 (type-union (make-numeric-type 'integer (and y-low
+                                                              (add-one y-low x-low x-high))
+                                                -1)
+                             (if (and y-high
+                                      x-len)
+                                 (multiple-value-bind (low high)
+                                     (logior-derive-unsigned-bounds (make-numeric-type 'integer 0 y-high)
+                                                                    x)
+                                   (make-numeric-type 'integer low high))
+                                 (make-numeric-type 'integer x-low))))
+                (t
+                 (cond ((and x-len y-len)
+                        (make-numeric-type 'integer
+                                           (min x-low y-low)
+                                           (nth-value 1 (logior-derive-unsigned-bounds x y))))
+                       ((and x-high y-high)
+                        (make-numeric-type 'integer
+                                           nil
+                                           (nth-value 1 (logior-derive-unsigned-bounds x y))))
+                       (t
+                        (specifier-type 'integer)))))))))))
 
 (defun logxor-derive-unsigned-bounds (x y)
   (let* ((a (numeric-type-low x))
@@ -336,77 +342,154 @@
          (if (and x-len y-len)
              (multiple-value-bind (low high)
                  (logxor-derive-unsigned-bounds x y)
-               (specifier-type `(integer ,low ,high)))
-             (specifier-type '(unsigned-byte* *))))
+               (make-numeric-type 'integer low high))
+             (specifier-type 'unsigned-byte)))
         ((and (not x-pos) (not y-pos))
          ;; Both are negative.  The result will be positive, and as long
          ;; as the longer.
-         (specifier-type `(unsigned-byte* ,(if (and x-len y-len)
-                                               (max x-len y-len)
-                                               '*))))
+         (make-numeric-type 'unsigned-byte (and x-len y-len
+                                                (max x-len y-len))))
         ((or (and (not x-pos) (not y-neg))
              (and (not y-pos) (not x-neg)))
          ;; Either X is negative and Y is positive or vice-versa. The
          ;; result will be negative.
-         (specifier-type `(integer ,(if (and x-len y-len)
-                                        (ash -1 (max x-len y-len))
-                                        '*)
-                           -1)))
+         (make-numeric-type 'integer (and x-len y-len
+                                          (ash -1 (max x-len y-len)))
+                            -1))
         ;; We can't tell what the sign of the result is going to be.
         ;; All we know is that we don't create new bits.
         ((and x-len y-len)
-         (specifier-type `(signed-byte ,(1+ (max x-len y-len)))))
+         (make-numeric-type 'signed-byte (1+ (max x-len y-len))))
         (t
          (specifier-type 'integer))))))
 
-(macrolet ((deffrob (logfun)
-             (let ((fun-aux (symbolicate logfun "-DERIVE-TYPE-AUX")))
-             `(defoptimizer (,logfun derive-type) ((x y))
-                (two-arg-derive-type x y #',fun-aux #',logfun)))))
-  (deffrob logand)
-  (deffrob logior)
-  (deffrob logxor))
+(defoptimizer (logxor derive-type) ((x y) node)
+  (add-type-intersection
+   (two-arg-derive-type x y #'logxor-derive-type-aux)
+   (combination-match2 (node :transform nil)
+     ;; If it's (logxor x (1- x)) then it will be a positive number,
+     ;; except for 0 => -1. This is used to count unset bits.
+     ((logxor x (- x 1))
+      (if (lvar-intersectp x (eql 0))
+          (specifier-type '(integer -1))
+          (specifier-type '(integer 1))))
+     ;; (logxor x (1+ x)) is positive, except -1 => -1.
+     ((logxor x (+ x 1))
+      (if (lvar-intersectp x (eql -1))
+          (specifier-type '(integer -1))
+          (specifier-type '(integer 1))))
+     ;; (logxor x (- x)) is <= 0
+     ((logxor x (- x))
+      (multiple-value-bind (len pos neg low high) (integer-type-length (lvar-type x))
+        (declare (ignore pos neg))
+        (if len
+            (make-numeric-type 'integer
+                               (ash -1 (integer-length (max (abs low) (abs high))))
+                               (if (<= low 0 high)
+                                   0
+                                   -2))
+            (if (lvar-intersectp x (eql 0))
+                (specifier-type '(integer * 0))
+                (specifier-type '(integer * -2))))))
+     ;; (logxor x (ash x -63))
+     ((logxor x (ash x (:constant shift (integer * -1))))
+      (multiple-value-bind (len pos neg low high) (integer-type-length (lvar-type x))
+        (declare (ignore pos neg))
+        (when len
+          ;; The result is unsigned
+          (let* ((m (max 0 high (lognot low)))
+                 (max (if (or (<= len (- shift))
+                              (= m (1- (ash 1 len))))
+                          m
+                          (1- (ash 1 len))))
+                 (min (min (cond ((> low 0)
+                                  (ash 1 (1- (integer-length low))))
+                                 ((< high -1)
+                                  (ash 1 (1- (integer-length (lognot high)))))
+                                 (t 0)))))
+            (make-numeric-type 'integer min max))))))))
+
+(defoptimizer (logior derive-type) ((x y) node)
+  (add-type-intersection
+   (two-arg-derive-type x y #'logior-derive-type-aux)
+   (combination-match2 (node :transform nil)
+     ;; (logior x (- x)) has the same width as X and is <= 0
+     ((logior x (- x))
+      (multiple-value-bind (len pos neg low high) (integer-type-length (lvar-type x))
+        (declare (ignore pos neg))
+        (if len
+            (make-numeric-type 'integer
+                               (let ((positive (if (plusp high)
+                                                   (1- (integer-length high))
+                                                   0))
+                                     (negative (if (minusp low)
+                                                   (if (= low (- (ash 1 len)))
+                                                       len
+                                                       (1- len))
+                                                   0)))
+                                 (- (ash 1 (max positive negative))))
+                               0)
+            (specifier-type '(integer * 0))))))))
+
+(defoptimizer (logand derive-type) ((x y) node)
+  (add-type-intersection
+   (two-arg-derive-type x y #'logand-derive-type-aux)
+   ;; (logand x (- x)) has the same width as (abs most-negative-X) and is >= 0
+   (combination-match2 (node :transform nil)
+    ((logand x (- x))
+     (multiple-value-bind (len pos neg low high) (integer-type-length (lvar-type y))
+       (declare (ignore pos neg))
+       (if len
+           (make-numeric-type 'integer
+                              (if (<= low 0 high)
+                                  0
+                                  1)
+                              (let ((positive (if (plusp high)
+                                                  (1- (integer-length high))
+                                                  0))
+                                    (negative (if (minusp low)
+                                                  (if (= low (- (ash 1 len)))
+                                                      (1+ len)
+                                                      (1- len))
+                                                  0)))
+                                (ash 1 (max positive negative))))
+           (if (types-equal-or-intersect (lvar-type y) (specifier-type '(eql 0)))
+               (specifier-type '(integer 0))
+               (specifier-type '(integer 1)))))))))
 
 (defoptimizer (logeqv derive-type) ((x y))
   (two-arg-derive-type x y (lambda (x y same-leaf)
                              (lognot-derive-type-aux
-                              (logxor-derive-type-aux x y same-leaf)))
-                       #'logeqv))
+                              (logxor-derive-type-aux x y same-leaf)))))
 (defoptimizer (lognand derive-type) ((x y))
   (two-arg-derive-type x y (lambda (x y same-leaf)
                              (lognot-derive-type-aux
-                              (logand-derive-type-aux x y same-leaf)))
-                       #'lognand))
+                              (logand-derive-type-aux x y same-leaf)))))
 (defoptimizer (lognor derive-type) ((x y))
   (two-arg-derive-type x y (lambda (x y same-leaf)
                              (lognot-derive-type-aux
-                              (logior-derive-type-aux x y same-leaf)))
-                       #'lognor))
+                              (logior-derive-type-aux x y same-leaf)))))
 (defoptimizer (logandc1 derive-type) ((x y))
   (two-arg-derive-type x y (lambda (x y same-leaf)
                              (if same-leaf
                                  (specifier-type '(eql 0))
                                  (logand-derive-type-aux
-                                  (lognot-derive-type-aux x) y)))
-                       #'logandc1))
+                                  (lognot-derive-type-aux x) y)))))
 (defoptimizer (logandc2 derive-type) ((x y))
   (two-arg-derive-type x y (lambda (x y same-leaf)
                              (if same-leaf
                                  (specifier-type '(eql 0))
                                  (logand-derive-type-aux
-                                  x (lognot-derive-type-aux y))))
-                       #'logandc2))
+                                  x (lognot-derive-type-aux y))))))
 (defoptimizer (logorc1 derive-type) ((x y))
   (two-arg-derive-type x y (lambda (x y same-leaf)
                              (if same-leaf
                                  (specifier-type '(eql -1))
                                  (logior-derive-type-aux
-                                  (lognot-derive-type-aux x) y)))
-                       #'logorc1))
+                                  (lognot-derive-type-aux x) y)))))
 (defoptimizer (logorc2 derive-type) ((x y))
   (two-arg-derive-type x y (lambda (x y same-leaf)
                              (if same-leaf
                                  (specifier-type '(eql -1))
                                  (logior-derive-type-aux
-                                  x (lognot-derive-type-aux y))))
-                       #'logorc2))
+                                  x (lognot-derive-type-aux y))))))

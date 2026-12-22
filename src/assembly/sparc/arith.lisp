@@ -46,10 +46,10 @@
   (lisp-return lra :offset 2)
 
   DO-STATIC-FUN
-  (inst ld code-tn null-tn (static-fun-offset 'two-arg-+))
+  (inst ld lip-tn null-tn (static-fun-offset 'two-arg-+))
   (inst li nargs (fixnumize 2))
   (inst move ocfp cfp-tn)
-  (inst j code-tn
+  (inst j lip-tn
         (- (* simple-fun-insts-offset n-word-bytes) fun-pointer-lowtag))
   (inst move cfp-tn csp-tn)
 
@@ -90,10 +90,10 @@
   (lisp-return lra :offset 2)
 
   DO-STATIC-FUN
-  (inst ld code-tn null-tn (static-fun-offset 'two-arg--))
+  (inst ld lip-tn null-tn (static-fun-offset 'two-arg--))
   (inst li nargs (fixnumize 2))
   (inst move ocfp cfp-tn)
-  (inst j code-tn
+  (inst j lip-tn
         (- (* simple-fun-insts-offset n-word-bytes) fun-pointer-lowtag))
   (inst move cfp-tn csp-tn)
 
@@ -193,10 +193,10 @@
   (lisp-return lra :offset 2)
 
   DO-STATIC-FUN
-  (inst ld code-tn null-tn (static-fun-offset 'two-arg-*))
+  (inst ld lip-tn null-tn (static-fun-offset 'two-arg-*))
   (inst li nargs (fixnumize 2))
   (inst move ocfp cfp-tn)
-  (inst j code-tn
+  (inst j lip-tn
         (- (* simple-fun-insts-offset n-word-bytes) fun-pointer-lowtag))
   (inst move cfp-tn csp-tn)
 
@@ -209,7 +209,6 @@
                                   (:note ,note)
                                   (:cost ,cost)
                                   (:translate *)
-                                  (:policy :fast-safe)
                                   (:arg-types ,type ,type)
                                   (:result-types ,type))
                                  ((:arg x ,sc nl0-offset)
@@ -274,7 +273,6 @@
                           (:note "unsigned fixnum truncate")
                           (:cost 45)
                           (:translate truncate)
-                          (:policy :fast-safe)
                           (:arg-types positive-fixnum positive-fixnum)
                           (:result-types positive-fixnum positive-fixnum))
                          ((:arg dividend any-reg nl0-offset)
@@ -294,7 +292,6 @@
 (define-assembly-routine (fixnum-truncate
                           (:note "fixnum truncate")
                           (:cost 50)
-                          (:policy :fast-safe)
                           (:translate truncate)
                           (:arg-types tagged-num tagged-num)
                           (:result-types tagged-num tagged-num))
@@ -342,7 +339,6 @@
 (define-assembly-routine (signed-truncate
                           (:note "(signed-byte 32) truncate")
                           (:cost 60)
-                          (:policy :fast-safe)
                           (:translate truncate)
                           (:arg-types signed-num signed-num)
                           (:result-types signed-num signed-num))
@@ -412,10 +408,10 @@
           (inst cmp x y)
 
           DO-STATIC-FN
-          (inst ld code-tn null-tn (static-fun-offset ',static-fn))
+          (inst ld lip-tn null-tn (static-fun-offset ',static-fn))
           (inst li nargs (fixnumize 2))
           (inst move ocfp cfp-tn)
-          (inst j code-tn
+          (inst j lip-tn
                 (- (* simple-fun-insts-offset n-word-bytes) fun-pointer-lowtag))
           (inst move cfp-tn csp-tn)
 
@@ -458,10 +454,10 @@
   (lisp-return lra :offset 2)
 
   DO-STATIC-FN
-  (inst ld code-tn null-tn (static-fun-offset 'eql))
+  (inst ld lip-tn null-tn (static-fun-offset 'eql))
   (inst li nargs (fixnumize 2))
   (inst move ocfp cfp-tn)
-  (inst j code-tn
+  (inst j lip-tn
         (- (* simple-fun-insts-offset n-word-bytes) fun-pointer-lowtag))
   (inst move cfp-tn csp-tn)
 
@@ -494,10 +490,10 @@
   (lisp-return lra :offset 2)
 
   DO-STATIC-FN
-  (inst ld code-tn null-tn (static-fun-offset 'two-arg-=))
+  (inst ld lip-tn null-tn (static-fun-offset 'two-arg-=))
   (inst li nargs (fixnumize 2))
   (inst move ocfp cfp-tn)
-  (inst j code-tn
+  (inst j lip-tn
         (- (* simple-fun-insts-offset n-word-bytes) fun-pointer-lowtag))
   (inst move cfp-tn csp-tn)
 
@@ -530,10 +526,10 @@
   (lisp-return lra :offset 2)
 
   DO-STATIC-FN
-  (inst ld code-tn null-tn (static-fun-offset 'two-arg-/=))
+  (inst ld lip-tn null-tn (static-fun-offset 'two-arg-/=))
   (inst li nargs (fixnumize 2))
   (inst move ocfp cfp-tn)
-  (inst j code-tn
+  (inst j lip-tn
         (- (* simple-fun-insts-offset n-word-bytes) fun-pointer-lowtag))
   (inst move cfp-tn csp-tn)
 

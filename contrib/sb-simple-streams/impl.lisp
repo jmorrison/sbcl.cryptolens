@@ -1,5 +1,3 @@
-;;; -*- lisp -*-
-;;;
 ;;; **********************************************************************
 ;;; This code was written by Paul Foley and has been placed in the public
 ;;; domain.
@@ -45,6 +43,20 @@
   (any-stream-instance-flags stream :input))
 
 (defmethod output-stream-p ((stream simple-stream))
+  (any-stream-instance-flags stream :output))
+
+(defmethod sb-int:binary-input-stream-p ((stream simple-stream))
+  (and (any-stream-instance-flags stream :input)
+       (not (any-stream-instance-flags stream :string))))
+
+(defmethod sb-int:binary-output-stream-p ((stream simple-stream))
+  (and (any-stream-instance-flags stream :output)
+       (not (any-stream-instance-flags stream :string))))
+
+(defmethod sb-int:character-input-stream-p ((stream simple-stream))
+  (any-stream-instance-flags stream :input))
+
+(defmethod sb-int:character-output-stream-p ((stream simple-stream))
   (any-stream-instance-flags stream :output))
 
 (defmethod open-stream-p ((stream simple-stream))
@@ -605,7 +617,8 @@
              if-exists if-does-not-exist
              (external-format :default)
              class mapped input-handle output-handle
-             #+win32 (overlapped t))
+             #+win32 (overlapped t)
+             (auto-close t))
   "Return a stream which reads from or writes to Filename.
   Defined keywords:
    :direction - one of :input, :output, :io, or :probe
@@ -622,7 +635,7 @@
    :input-handle - a stream or Unix file descriptor to read from
    :output-handle - a stream or Unix file descriptor to write to"
   (declare (ignore element-type external-format input-handle output-handle
-                   #+win32 overlapped
+                   #+win32 overlapped auto-close
                    if-exists if-does-not-exist))
   (let ((class (or class 'sb-sys:fd-stream))
         (options (copy-list options))
@@ -642,6 +655,7 @@
            (when (subtypep class 'file-simple-stream)
              (when (eq direction :probe)
                (setq class 'probe-simple-stream)))
+           (remf options :auto-close)
            (apply #'make-instance class :filename filespec options))
           ((subtypep class 'sb-gray:fundamental-stream)
            (remf options :class)

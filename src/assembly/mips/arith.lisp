@@ -37,7 +37,7 @@
                           (:temp temp2 non-descriptor-reg nl2-offset)
                           (:temp pa-flag non-descriptor-reg nl4-offset)
                           (:temp lra descriptor-reg lra-offset)
-                          (:temp lip interior-reg lip-offset)
+                          (:temp lip any-reg lip-offset)
                           (:temp nargs any-reg nargs-offset)
                           (:temp ocfp any-reg ocfp-offset))
   (inst or temp x y)
@@ -58,7 +58,7 @@
   (inst sra temp2 y n-fixnum-tag-bits)
   (inst addu temp temp1 temp2)
   (with-fixed-allocation (res pa-flag temp2 bignum-widetag
-                          (1+ bignum-digits-offset) nil)
+                          (1+ bignum-digits-offset))
     (storew temp res bignum-digits-offset other-pointer-lowtag))
   (lisp-return lra lip :offset 2)
 
@@ -86,7 +86,7 @@
                           (:temp temp2 non-descriptor-reg nl2-offset)
                           (:temp pa-flag non-descriptor-reg nl4-offset)
                           (:temp lra descriptor-reg lra-offset)
-                          (:temp lip interior-reg lip-offset)
+                          (:temp lip any-reg lip-offset)
                           (:temp nargs any-reg nargs-offset)
                           (:temp ocfp any-reg ocfp-offset))
   (inst or temp x y)
@@ -107,7 +107,7 @@
   (inst sra temp2 y n-fixnum-tag-bits)
   (inst subu temp temp1 temp2)
   (with-fixed-allocation (res pa-flag temp2 bignum-widetag
-                          (1+ bignum-digits-offset) nil)
+                          (1+ bignum-digits-offset))
     (storew temp res bignum-digits-offset other-pointer-lowtag))
   (lisp-return lra lip :offset 2)
 
@@ -139,7 +139,7 @@
                           (:temp hi non-descriptor-reg nl2-offset)
                           (:temp pa-flag non-descriptor-reg nl4-offset)
                           (:temp lra descriptor-reg lra-offset)
-                          (:temp lip interior-reg lip-offset)
+                          (:temp lip any-reg lip-offset)
                           (:temp nargs any-reg nargs-offset)
                           (:temp ocfp any-reg ocfp-offset))
   ;; If either arg is not a fixnum, call the static function.
@@ -206,7 +206,6 @@
                                   (:note ,note)
                                   (:cost ,cost)
                                   (:translate *)
-                                  (:policy :fast-safe)
                                   (:arg-types ,type ,type)
                                   (:result-types ,type))
                                  ((:arg x ,sc nl0-offset)
@@ -229,7 +228,6 @@
                           (:note "unsigned fixnum truncate")
                           (:cost 45)
                           (:translate truncate)
-                          (:policy :fast-safe)
                           (:arg-types positive-fixnum positive-fixnum)
                           (:result-types positive-fixnum positive-fixnum))
                          ((:arg dividend any-reg nl0-offset)
@@ -250,7 +248,6 @@
 (define-assembly-routine (fixnum-truncate
                           (:note "fixnum truncate")
                           (:cost 50)
-                          (:policy :fast-safe)
                           (:translate truncate)
                           (:arg-types tagged-num tagged-num)
                           (:result-types tagged-num tagged-num))
@@ -272,7 +269,6 @@
 (define-assembly-routine (signed-truncate
                           (:note "(signed-byte 32) truncate")
                           (:cost 60)
-                          (:policy :fast-safe)
                           (:translate truncate)
                           (:arg-types signed-num signed-num)
                           (:result-types signed-num signed-num))
@@ -309,7 +305,7 @@
 
                                   (:temp temp non-descriptor-reg nl0-offset)
                                   (:temp lra descriptor-reg lra-offset)
-                                  (:temp lip interior-reg lip-offset)
+                                  (:temp lip any-reg lip-offset)
                                   (:temp nargs any-reg nargs-offset)
                                   (:temp ocfp any-reg ocfp-offset))
           (inst or temp x y)
@@ -350,7 +346,7 @@
 
                           (:temp temp non-descriptor-reg nl0-offset)
                           (:temp lra descriptor-reg lra-offset)
-                          (:temp lip interior-reg lip-offset)
+                          (:temp lip any-reg lip-offset)
                           (:temp nargs any-reg nargs-offset)
                           (:temp ocfp any-reg ocfp-offset))
   (inst beq x y RETURN-T)
@@ -389,7 +385,7 @@
 
                           (:temp temp non-descriptor-reg nl0-offset)
                           (:temp lra descriptor-reg lra-offset)
-                          (:temp lip interior-reg lip-offset)
+                          (:temp lip any-reg lip-offset)
                           (:temp nargs any-reg nargs-offset)
                           (:temp ocfp any-reg ocfp-offset))
   (inst or temp x y)
@@ -425,7 +421,7 @@
 
                           (:temp temp non-descriptor-reg nl0-offset)
                           (:temp lra descriptor-reg lra-offset)
-                          (:temp lip interior-reg lip-offset)
+                          (:temp lip any-reg lip-offset)
                           (:temp nargs any-reg nargs-offset)
                           (:temp ocfp any-reg ocfp-offset))
   (inst or temp x y)

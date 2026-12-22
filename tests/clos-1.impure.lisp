@@ -231,15 +231,16 @@
                         (:arguments &whole)))
                 program-error))
 
-(let (warnings)
-  (handler-bind ((warning (lambda (c) (push c warnings))))
-    (eval '(define-method-combination bug-309084-b/mc nil
-             ((all *))
-             (:arguments x &optional (y 'a yp) &key (z 'b zp) &aux (w (list y z)))
-             `(list ,x ,y ,yp ,z ,zp ,w)))
-    ;; Should not get any "assigned but never read" warnings.
-    (assert (= (length warnings) 1))
-    (assert (search "&OPTIONAL and &KEY" (princ-to-string (car warnings))))))
+(with-test (:name :bug-309084-b/mc)
+  (let (warnings)
+    (handler-bind ((warning (lambda (c) (push c warnings))))
+      (eval '(define-method-combination bug-309084-b/mc nil
+              ((all *))
+              (:arguments x &optional (y 'a yp) &key (z 'b zp) &aux (w (list y z)))
+              `(list ,x ,y ,yp ,z ,zp ,w)))
+      ;; Should not get any "assigned but never read" warnings.
+      (assert (= (length warnings) 1))
+      (assert (search "&OPTIONAL and &KEY" (princ-to-string (car warnings)))))))
 
 (defgeneric bug-309084-b/gf (a &optional b &key &allow-other-keys)
   (:method-combination bug-309084-b/mc)
@@ -407,3 +408,25 @@
   (let ((string (with-output-to-string (s)
                   (example-method-combination-order-nil-gf t s))))
     (assert (string= string "1: T and 2: T"))))
+
+(defmethod one-required-argument ((x standard-object))
+  (list x))
+(defmethod one-required-argument ((x t))
+  (list t))
+(with-test (:name :one-required-argument-standard-object-not-just-instance)
+  (assert (equal (one-required-argument #'one-required-argument)
+                 (list #'one-required-argument)))
+  (assert (equal (one-required-argument #p"") (list t)))
+  (assert (equal (one-required-argument (make-condition 'error)) (list t))))
+
+(defmethod many-required-arguments ((x standard-object) a b c d e f g h i &rest args)
+  (cons x args))
+(defmethod many-required-arguments ((x t) a b c d e f g h i &rest args)
+  args)
+(with-test (:name :many-required-arguments-standard-object-not-just-instance)
+  (assert (equal (many-required-arguments #'many-required-arguments 1 2 3 4 5 6 7 8 9 10 11 12)
+                 (list #'many-required-arguments 10 11 12)))
+  (assert (equal (many-required-arguments #p"" 1 2 3 4 5 6 7 8 9 10 11 12)
+                 (list 10 11 12)))
+  (assert (equal (many-required-arguments (make-condition 'error) 1 2 3 4 5 6 7 8 9 10 11 12)
+                 (list 10 11 12))))

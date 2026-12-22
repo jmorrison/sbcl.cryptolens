@@ -64,7 +64,6 @@
   (:args (frame-pointer :scs (descriptor-reg))
          (variable-home-tn :load-if nil))
   (:results (value :scs (descriptor-reg any-reg)))
-  (:policy :fast-safe)
   (:generator 4
     (aver (sc-is variable-home-tn control-stack))
     (loadw value frame-pointer
@@ -73,7 +72,6 @@
   (:args (frame-pointer :scs (descriptor-reg))
          (value :scs (descriptor-reg any-reg)))
   (:results (variable-home-tn :load-if nil))
-  (:policy :fast-safe)
   (:generator 4
     (aver (sc-is variable-home-tn control-stack))
     (storew value frame-pointer
@@ -764,7 +762,7 @@
                                  :from (:argument 0)
                                  :to :eval)
                                 ,name))
-                 *register-arg-names* *register-arg-offsets*))
+                 register-arg-names *register-arg-offsets*))
 
      ,@(when (eq return :tail)
          '((:temporary (:sc unsigned-reg :from (:argument 1) :to (:argument 2))
@@ -791,7 +789,7 @@
                               ;; Move the necessary args to registers,
                               ;; this moves them all even if they are
                               ;; not all needed.
-               ,@(loop for name in *register-arg-names*
+               ,@(loop for name in register-arg-names
                        for index downfrom -1
                        collect `(loadw ,name new-fp ,index)))
              '((if (zerop nargs)
@@ -863,7 +861,7 @@
        ,@(unless (eq named :direct)  ;; handle-single-step-around-trap can't handle it
            `((when step-instrumenting
                (emit-single-step-test)
-               (inst jmp :eq DONE)
+               (inst jmp :e DONE)
                (inst break single-step-around-trap))))
        DONE
 
@@ -1219,7 +1217,7 @@
         (if (zerop i)
             (inst test ecx-tn ecx-tn)
             (inst cmp ecx-tn (fixnumize i)))
-        (inst jmp :eq DONE)))
+        (inst jmp :e DONE)))
 
     (inst jmp DONE)
 
@@ -1234,7 +1232,6 @@
 
 (define-vop ()
   (:translate sb-c::%more-kw-arg)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg) :to (:result 1))
          (index :scs (any-reg immediate) :to (:result 1) :target keyword))
   (:arg-types * tagged-num)
@@ -1254,7 +1251,6 @@
 
 (define-vop (more-arg/c)
   (:translate sb-c:%more-arg)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg) :to (:result 1)))
   (:info index)
   (:arg-types * (:constant (signed-byte 32)))
@@ -1266,7 +1262,6 @@
 
 (define-vop (more-arg)
   (:translate sb-c:%more-arg)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg) :to (:result 1))
          (index :scs (any-reg) :to (:result 1) :target value))
   (:arg-types * tagged-num)
@@ -1278,7 +1273,6 @@
     (inst mov value (make-ea :dword :base object :index value))))
 
 (define-vop (more-arg-or-nil)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg) :to (:result 1))
          (count :scs (any-reg) :to (:result 1)))
   (:arg-types * tagged-num)
@@ -1296,7 +1290,6 @@
 ;;; Turn more arg (context, count) into a list.
 (define-vop ()
   (:translate %listify-rest-args)
-  (:policy :safe)
   ;; CONTEXT is used throughout the copying loop
   (:args (context :scs (descriptor-reg) :to :save)
          (count :scs (any-reg) :target ecx))
@@ -1360,7 +1353,6 @@
 ;;; compute supplied - fixed, and return a pointer that many words
 ;;; below the current stack top.
 (define-vop ()
-  (:policy :fast-safe)
   (:translate sb-c::%more-arg-context)
   (:args (supplied :scs (any-reg) :target count))
   (:arg-types positive-fixnum (:constant fixnum))
@@ -1380,7 +1372,6 @@
 
 ;;; Signal wrong argument count error if NARGS isn't equal to COUNT.
 (define-vop (verify-arg-count)
-  (:policy :fast-safe)
   (:args (nargs :scs (any-reg)))
   (:arg-types positive-fixnum (:constant t) (:constant t))
   (:info min max)
@@ -1429,11 +1420,10 @@
   (inst cmp (make-ea-for-symbol-value sb-impl::*stepping*) 0))
 
 (define-vop (step-instrument-before-vop)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 3
      (emit-single-step-test)
-     (inst jmp :eq DONE)
+     (inst jmp :e DONE)
      (inst break single-step-before-trap)
      DONE
      (note-this-location vop :internal-error)))

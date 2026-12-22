@@ -195,7 +195,6 @@
 
 (define-vop (sign-extend)
   (:translate sign-extend)
-  (:policy :fast-safe)
   ;; Need to wire this to EAX since in x86 some dword registers don't
   ;; have a matching word or byte register.
   (:args (val :scs (signed-reg) :target eax))
@@ -207,11 +206,10 @@
   (:ignore eax)
   (:generator 1
    (inst movsx res
-         (make-random-tn :kind :normal
-                         :sc (sc-or-lose (ecase size
-                                           (8 'byte-reg)
-                                           (16 'word-reg)))
-                         :offset (tn-offset val)))))
+         (make-random-tn (sc-or-lose (ecase size
+                                       (8 'byte-reg)
+                                       (16 'word-reg)))
+           (tn-offset val)))))
 
 #-sb-xc-host
 (defun sign-extend (x size)
@@ -222,7 +220,6 @@
 
 (define-vop (foreign-symbol-sap)
   (:translate foreign-symbol-sap)
-  (:policy :fast-safe)
   (:args)
   (:arg-types (:constant simple-string))
   (:info foreign-symbol)
@@ -233,7 +230,6 @@
 
 (define-vop (foreign-symbol-dataref-sap)
   (:translate foreign-symbol-dataref-sap)
-  (:policy :fast-safe)
   (:args)
   (:arg-types (:constant simple-string))
   (:info foreign-symbol)
@@ -408,17 +404,8 @@ pointer to the arguments."
               (inst push eax)                       ; arg1
               (inst push (ash index 2))             ; arg0
 
-              #+sb-thread
-              (progn
-                (inst mov eax (foreign-symbol-address "callback_wrapper_trampoline"))
-                (inst call eax))
-
-              #-sb-thread
-              (progn
-                (inst push (make-ea :dword ; function
-                                    :disp (static-fdefn-fun-addr 'enter-alien-callback)))
-                (inst mov  eax (foreign-symbol-address "funcall3"))
-                (inst call eax))
+              (inst mov eax (callback_wrapper_trampoline))
+              (inst call eax)
 
               ;; now put the result into the right register
               (cond

@@ -34,32 +34,69 @@
              ;; later turn out to be of the wrong type.
              ;; And ir1-transforms suffer from this because
              ;; they expect LVAR-VALUE to be of a restricted type.
-             (or (not (lvar-reoptimize principal-lvar))
-                 (ctypep (constant-value leaf) type)))
+             (or (ctypep (constant-value leaf) type)
+                 ;; Don't return T for type-singleton-p, it may still mismatch.
+                 (return-from constant-lvar-p)))
         ;; check for EQL types and singleton numeric types
         (values (type-singleton-p type)))))
 
-(defun lvar-constant (lvar)
+(defun node-constant (node &optional ignore-types)
+  (when node
+    (let ((type (node-derived-type node)))
+      (labels ((process-ref (ref)
+                 (when (ref-p ref)
+                   (let (leaf)
+                     (if (constant-p (setf leaf (ref-leaf ref)))
+                         (when (or ignore-types
+                                   (ctypep (constant-value leaf) (single-value-type type)))
+                           (values leaf ref))
+                         (process-lvar (lambda-var-ref-lvar ref))))))
+               (process-lvar (lvar)
+                 (when lvar
+                   (process-ref (lvar-uses (principal-lvar lvar)))))
+               (process-node (node)
+                 (cond ((cast-p node)
+                        (process-lvar (cast-value node)))
+                       ((ref-p node)
+                        (process-ref node)))))
+        (process-node node)))))
+
+(defun lvar-constant (lvar &optional ignore-types)
   (declare (type lvar lvar))
-  (let* ((type (lvar-type lvar))
-         (principal-lvar (principal-lvar lvar))
-         (principal-use (lvar-uses principal-lvar))
+  (let ((type (lvar-type lvar)))
+    (labels ((process-lvar (lvar)
+               (when lvar
+                 (let* ((principal-lvar (principal-lvar lvar))
+                        (principal-use (lvar-uses principal-lvar))
+                        leaf)
+                   (when (ref-p principal-use)
+                     (if (constant-p (setf leaf (ref-leaf principal-use)))
+                         (when (or ignore-types
+                                   (ctypep (constant-value leaf) type))
+                           (values leaf principal-use))
+                         (process-lvar (lambda-var-ref-lvar principal-use))))))))
+      (process-lvar lvar))))
+
+(defun constant-node-p (node)
+  (let* ((type (node-derived-type node))
          leaf)
-    (and (ref-p principal-use)
-         (constant-p (setf leaf (ref-leaf principal-use)))
-         (or (not (lvar-reoptimize principal-lvar))
-             (ctypep (constant-value leaf) type))
-         leaf)))
+    (if (and (ref-p node)
+             (constant-p (setf leaf (ref-leaf node)))
+             ;; Complex arrays get turned into simple arrays when compiling to a fasl.
+             (not (typep (constant-value leaf) '(and array (not simple-array)))))
+        (values t (constant-value leaf))
+        ;; check for EQL types and singleton numeric types
+        (type-singleton-p type))))
 
 (defun constant-lvar-ignore-types-p (lvar &optional (singleton-types t))
   (declare (type lvar lvar))
-  (let ((use (principal-lvar-use lvar)))
-    (or (and (ref-p use)
-             (constant-p (ref-leaf use))
-             (not (typep (constant-value (ref-leaf use)) '(and array (not simple-array)))))
-        ;; check for EQL types and singleton numeric types
-        (and singleton-types
-             (values (type-singleton-p (lvar-type lvar)))))))
+  (or (let ((constant (lvar-constant lvar t)))
+        (and constant
+             ;; non-simple arrays will become simple when saving to a fasl.
+             (not (typep (constant-value constant) '(and array (not simple-array))))))
+      ;; check for EQL types and singleton numeric types
+      (and singleton-types
+           (values (type-singleton-p (lvar-type lvar))))))
 
 ;;; Are all the uses constant?
 (defun constant-lvar-uses-p (lvar)
@@ -82,15 +119,12 @@
 
 ;;; Return the constant value for an LVAR whose only use is a constant
 ;;; node.
-(defun lvar-value (lvar)
+(defun lvar-value (lvar &optional ignore-types)
   (declare (type lvar lvar))
-  (let ((use  (principal-lvar-use lvar))
-        (type (lvar-type lvar))
-        leaf)
-    (if (and (ref-p use)
-             (constant-p (setf leaf (ref-leaf use))))
-        (values (constant-value leaf) leaf)
-        (multiple-value-bind (constantp value) (type-singleton-p type)
+  (let ((constant (lvar-constant lvar ignore-types)))
+    (if constant
+        (values (constant-value constant) constant)
+        (multiple-value-bind (constantp value) (type-singleton-p (lvar-type lvar))
           (unless constantp
             (error "~S used on non-constant LVAR ~S" 'lvar-value lvar))
           (values value (find-constant value))))))
@@ -98,6 +132,10 @@
 (declaim (inline lvar-value-is))
 (defun lvar-value-is (lvar value)
   (and (constant-lvar-p lvar) (eql (lvar-value lvar) value)))
+
+(defun lvar-value-equal (lvar value)
+  (and (constant-lvar-p lvar)
+       (equal (lvar-value lvar) value)))
 
 ;;; Return true if ARG is NIL, or is a constant-lvar whose
 ;;; value is NIL, false otherwise.
@@ -111,6 +149,11 @@
     (loop for use in uses
           for leaf = (ref-leaf use)
           collect (constant-value leaf))))
+
+(declaim (inline constant-ref-p))
+(defun constant-ref-p (ref)
+  (and (ref-p ref)
+       (constant-p (ref-leaf ref))))
 
 ;;;; interface for obtaining results of type inference
 
@@ -162,10 +205,10 @@
 ;;; does the same -- so there is no way to use the derived information in
 ;;; general.
 ;;;
-;;; So, the conservative option is to use the derived type if the leaf has
-;;; only a single ref -- in which case there cannot be a prior call that
-;;; mutates it. Otherwise we use the declared type or punt to the most general
-;;; type we know to be correct for sure.
+;;; So, the conservative option is to use the derived type if the leaf
+;;; has only a single ref -- in which case there cannot be a prior
+;;; call that mutates it. Otherwise we punt to the most general type
+;;; we know to be correct for sure.
 (defun lvar-conservative-type (lvar)
   (let ((derived-type (lvar-type lvar))
         (t-type *universal-type*))
@@ -192,26 +235,21 @@
            derived-type))))
 
 (defun node-conservative-type (node)
-  (let* ((derived-values-type (node-derived-type node))
-         (derived-type (single-value-type derived-values-type)))
-    (if (ref-p node)
-        (let ((leaf (ref-leaf node)))
-          (if (and (basic-var-p leaf)
-                   (cdr (leaf-refs leaf)))
-              (coerce-to-values
-               (if (eq :declared (leaf-where-from leaf))
-                   (let ((leaf-type (leaf-type leaf))
-                         (cons-type (specifier-type 'cons)))
-                     ;; If LEAF-TYPE is (or null some-cons-type) and
-                     ;; DERIVED-TYPE is known to be non-null, use
-                     ;; SOME-CONS-TYPE in that case, because a cons
-                     ;; can't become null.
-                     (if (csubtypep derived-type cons-type)
-                         (type-intersection leaf-type cons-type)
-                         leaf-type))
-                   (conservative-type derived-type)))
-              derived-values-type))
-        derived-values-type)))
+  (when (cast-p node)
+    (setf node (principal-lvar-use (cast-value node))))
+  (flet ((node-type (node)
+           (let* ((derived-values-type (node-derived-type node))
+                  (derived-type (single-value-type derived-values-type)))
+             (if (ref-p node)
+                 (let ((leaf (ref-leaf node)))
+                   (if (and (basic-var-p leaf)
+                            (cdr (leaf-refs leaf)))
+                       (coerce-to-values (conservative-type derived-type))
+                       derived-values-type))
+                 derived-values-type))))
+    (if (listp node)
+        (apply #'values-type-union (mapcar #'node-type node))
+        (node-type node))))
 
 (defun conservative-type (type)
   (cond ((or (eq type *universal-type*)
@@ -265,29 +303,6 @@
          t)
         ((types-equal-or-intersect type (specifier-type '(or cons (and array (not simple-array)))))
          t)))
-
-;;; If LVAR is an argument of a function, return a type which the
-;;; function checks LVAR for.
-(defun lvar-externally-checkable-type (lvar)
-  (declare (type lvar lvar))
-  (let ((dest (lvar-dest lvar)))
-    (when (basic-combination-p dest)
-      (when (call-full-like-p dest)
-        (let ((info (and (eq (basic-combination-kind dest) :known)
-                         (basic-combination-fun-info dest))))
-          (if (and info
-                   (fun-info-externally-checkable-type info))
-              (return-from lvar-externally-checkable-type
-                (coerce-to-values (funcall (fun-info-externally-checkable-type info) dest lvar)))
-              (map-combination-args-and-types
-               (lambda (arg type &rest args)
-                 (declare (ignore args))
-                 (when (eq arg lvar)
-                   (return-from lvar-externally-checkable-type
-                     (coerce-to-values type))))
-               dest
-               :defined-here t :asserted-type t)))))
-    *wild-type*))
 
 ;;;; interface routines used by optimizers
 
@@ -311,15 +326,20 @@
                    (prev (node-prev dest) :exit-if-null)
                    (block (ctran-block prev))
                    (component (block-component block)))
+          (when (valued-node-p dest)
+            (let ((dest (node-dest dest)))
+              (when (and (if-p dest)
+                         (node-prev dest))
+                (reoptimize-node dest))))
           (setf (block-reoptimize block) t)
           (reoptimize-component component :maybe))
-        (loop for cast in (lvar-dependent-nodes lvar)
-              unless (or (not (node-p cast))
-                         (node-deleted cast))
+        (loop for node in (lvar-dependent-nodes lvar)
+              unless (or (not (node-p node))
+                         (node-deleted node))
               do
-              (setf (node-reoptimize cast) t)
-              (setf (block-reoptimize (node-block cast)) t)
-              (reoptimize-component (node-component cast) :maybe)))))
+              (setf (node-reoptimize node) t)
+              (setf (block-reoptimize (node-block node)) t)
+              (reoptimize-component (node-component node) :maybe)))))
   (values))
 
 (defun reoptimize-node (node)
@@ -353,6 +373,9 @@
         ;; Don't use type/=, it will return NIL on unknown types.
         ;; Instead of checking the second value just negate TYPE=
         (unless (type= initial-type int)
+          ;; (when (and (eq int *empty-type*)
+          ;;            (neq rtype *empty-type*))
+          ;;   (break))
           ;; This assertion is easily legitimately violated by
           ;; transforms.
           #+(or)
@@ -399,28 +422,31 @@
 ;;; splitting off DEST a new CAST node; old LVAR will deliver values
 ;;; to CAST. If we improve the assertion, we set TYPE-CHECK to
 ;;; guarantee that the new assertion will be checked.
-(defun assert-lvar-type (lvar type policy &optional context)
+(defun assert-lvar-type (lvar type policy &optional context not-asserted)
   (declare (type lvar lvar) (type ctype type))
-  (unless (type-asserted-p lvar type)
+  (when (or not-asserted
+            (not (type-asserted-p lvar type)))
     (let ((internal-lvar (make-lvar))
           (dest (lvar-dest lvar)))
       (substitute-lvar internal-lvar lvar)
       (let ((cast (insert-cast-before dest lvar type policy
                                       context)))
         (use-lvar cast internal-lvar)
-        t))))
+        (maybe-terminate-block cast nil)
+        cast))))
 
-(defun assert-node-type (node type policy &optional context)
+(defun assert-node-type (node type policy &optional context not-asserted)
   (declare (type node node) (type ctype type))
   (let ((lvar (node-lvar node)))
-    (unless (type-asserted-p lvar type)
+    (when (or not-asserted
+              (not (type-asserted-p lvar type)))
       (let ((new-lvar (make-lvar)))
         (%delete-lvar-use node)
         (use-lvar node new-lvar)
         (let ((cast (insert-cast-after node new-lvar type policy
                                        context)))
           (use-lvar cast lvar)
-          t)))))
+          cast)))))
 
 
 ;;;; IR1-OPTIMIZE
@@ -527,7 +553,14 @@
         (cif
          ;; Don't want comparisons of constants against constants
          ;; from reaching the VOPs.
-         (ir1-optimize-if node t))))))
+         (ir1-optimize-if node t))
+        (cast
+         ;; Simply clearing node-reoptimize will stop cast-type-check
+         ;; from working.
+         (when (and (cast-%type-check node)
+                    (values-subtypep (lvar-derived-type (cast-value node))
+                                     (cast-type-to-check node)))
+           (setf (cast-%type-check node) nil)))))))
 
 ;;; Only handle constant folding, some VOPs do not work
 ;;; on constants.
@@ -537,8 +570,7 @@
         (kind (basic-combination-kind node)))
     (case kind
       (:known
-       (cond ((and (constant-fold-call-p node)
-                   (constant-fold-call node)))
+       (cond ((constant-fold-call node))
              ((and (ir1-attributep (fun-info-attributes info) commutative)
                    (= (length args) 2)
                    (constant-lvar-p (first args))
@@ -736,8 +768,8 @@
              (combination (lvar-uses lvar)))
         (labels ((erase-types (type)
                    (dolist (ref (leaf-refs lambda))
-                     (let* ((lvar (node-lvar ref))
-                            (combination (lvar-dest lvar)))
+                     (let ((combination (node-dest ref)))
+                       (replace-node-type ref (values-specifier-type '(values function &optional)))
                        (setf (node-derived-type combination) type)
                        (principal-lvar-single-valuify (node-lvar combination))
                        (reoptimize-lvar (node-lvar combination))))
@@ -788,16 +820,54 @@
                    (when (find-result-type return)
                      (go :restart)))
                  (res (return-result-type return)))))
-
-           (when (type/= (res) (tail-set-type tails))
+           (unless (type= (res) (tail-set-type tails))
              (setf (tail-set-type tails) (res))
              (dolist (fun (tail-set-funs tails))
-               (dolist (ref (leaf-refs fun))
-                 (reoptimize-lvar (node-lvar ref))))))))))
+               (let* ((entry-type (fun-type-change-return (leaf-type fun) (res)))
+                      (ref-type (make-single-value-type entry-type)))
+                 (setf (leaf-type fun) entry-type)
+                 (dolist (ref (leaf-refs fun))
+                   (setf (node-derived-type ref) ref-type)
+                   (reoptimize-lvar (node-lvar ref)))))))))))
 
 ;;;; IF optimization
 
 (declaim (start-block ir1-optimize-if kill-if-branch-1))
+
+;;; Make the 0 branch go directly to 2
+;;; (if (> (if x (length x) 0) 10)
+;;;     1
+;;;     2)
+(defun bypass-if (if test block)
+  (let ((combination (lvar-uses test)))
+    (when (and (combination-p combination)
+               (eq (combination-kind combination) :known))
+      (let ((info (combination-fun-info combination)))
+        (when (and info
+                   (flushable-combination-p combination)
+                   (skip-nodes-before-node-p block combination))
+          (loop for arg in (combination-args combination)
+                for uses = (lvar-uses arg)
+                for type = (lvar-type arg)
+                when (consp uses)
+                do
+                (loop for use in uses
+                      when (eq (next-block use) block)
+                      do (let ((node-type (single-value-type (node-derived-type use))))
+                           (when (type/= type node-type)
+                             (let ((types (loop for arg2 in (combination-args combination)
+                                                collect (if (eq arg arg2)
+                                                            node-type
+                                                            (lvar-type arg2)))))
+                               (let ((derived (combination-derive-type-for-arg-types combination types)))
+                                 (cond ((not derived))
+                                       ((eq (setf derived (single-value-type derived))
+                                            (specifier-type 'null))
+                                        (change-block-successor (node-block use) block (if-alternative if))
+                                        (delete-lvar-use use))
+                                       ((not (types-equal-or-intersect derived (specifier-type 'null)))
+                                        (change-block-successor (node-block use) block (if-consequent if))
+                                        (delete-lvar-use use))))))))))))))
 
 ;;; Check whether the predicate is known to be true or false,
 ;;; deleting the IF node in favor of the appropriate branch when this
@@ -809,7 +879,8 @@
 (defun ir1-optimize-if (node &optional fast)
   (declare (type cif node))
   (let* ((test (if-test node))
-         (block (node-block node))(type (lvar-type test))
+         (block (node-block node))
+         (type (lvar-type test))
          (consequent  (if-consequent  node))
          (alternative (if-alternative node))
          (victim
@@ -834,10 +905,13 @@
                                        (node-derived-type consequent-ref)
                                        (node-derived-type (block-start-node alternative)))
                                       :from-scratch t))
+                  ;; Avoid code deletion notes
+                  (setf (ctran-source-path (block-start alternative)) nil)
                   alternative))))
     (cond (victim
            (kill-if-branch-1 node test block victim))
           ((not fast)
+           (bypass-if node test block)
            (tension-if-if-1 node test block)
            (duplicate-if-if-1 node test block)))))
 
@@ -889,7 +963,7 @@
            (when (and (lambda-var-p var)
                       (not (lambda-var-specvar var))
                       (functional-kind-eq (lambda-var-home var) let)
-                      (let-var-immediately-used-p ref var test)
+                      (let-var-immediately-used-p ref var test :flushable t :no-effect t)
                       ;; Rely on constraint propagation to determine
                       ;; that the var with the value of NIL is never
                       ;; used outside of the test itself.
@@ -947,7 +1021,7 @@
                                     penultimate))
                    (next-block (or (node-ends-block penultimate)
                                    (car (block-succ (node-block penultimate)))))
-                   (ctran (make-ctran :kind :block-start))
+                   (ctran (make-ctran :block-start))
                    (new-block (make-block-key :start ctran
                                               :pred (block-pred next-block)
                                               :succ (list next-block)))
@@ -965,7 +1039,7 @@
               (push ref (lambda-refs lambda))
               (setf (combination-args call) (last all-args))
               (setf (lambda-vars original-lambda) (last all-vars)
-                    (lambda-tail-set lambda) (make-tail-set :funs (list lambda)))
+                    (lambda-tail-set lambda) (make-tail-set (list lambda)))
               (setf (bind-lambda bind) lambda)
               (loop for var in vars
                     do (setf (lambda-var-home var) lambda))
@@ -1027,9 +1101,7 @@
            (use-block (node-block use))
            (new-ctran (make-ctran))
            (new-lvar (make-lvar))
-           (new-node (make-if :test new-lvar
-                              :consequent cblock
-                              :alternative ablock))
+           (new-node (make-if new-lvar cblock ablock))
            (new-block (ctran-starts-block new-ctran)))
       (link-node-to-previous-ctran new-node new-ctran)
       (setf (lvar-dest new-lvar) new-node)
@@ -1082,8 +1154,10 @@
       (cond (value
              ;; The number of consumed values is now known, reoptimize the users.
              ;; The VALUES transform in particular benefits from this.
-             (do-uses (use value)
-               (reoptimize-node use))
+             (let ((type (node-derived-type node)))
+               (do-uses (use value)
+                 (reoptimize-node use)
+                 (derive-node-type use type)))
              (delete-filter node (node-lvar node) value))
             (t
              (unlink-node node))))))
@@ -1092,11 +1166,15 @@
 ;;;; combination IR1 optimization
 
 (declaim (start-block ir1-optimize-combination maybe-terminate-block
-                      validate-call-type recognize-known-call))
+                      validate-call-type recognize-known-call
+                      derive-combination-type))
 
 (defun check-important-result (node info)
-  (when (and (null (node-lvar node))
-             (ir1-attributep (fun-info-attributes info) important-result)
+  (when (and (ir1-attributep (fun-info-attributes info) important-result)
+             (or (null (node-lvar node))
+                 (null (principal-lvar-end (node-lvar node))))
+             ;; A constant might be propagated directly, disconnecting the lvar
+             (not (type-singleton-p (single-value-type (node-derived-type node))))
              (neq (combination-info node) :important-result-discarded))
     (when (lvar-fun-is (combination-fun node) '(adjust-array))
       (let ((type (lvar-type (car (combination-args node)))))
@@ -1125,6 +1203,202 @@
                (return-from check-proper-sequences))))
      combination :info info)))
 
+(defun derive-combination-type (combination &optional (show *show-transforms-p*))
+  (let* ((info (basic-combination-fun-info combination))
+         (fun (fun-info-derive-type info)))
+    (when fun
+      (let ((res (funcall fun combination)))
+        (when res
+          (when (eq show :derive-type)
+            (show-type-derivation combination res))
+          (coerce-to-values res))))))
+
+(defun collect-lvar-vars (lvar)
+  (declare (type lvar lvar))
+  (let ((use (principal-lvar-use lvar)))
+    (cond ((ref-p use)
+           (let ((leaf (ref-leaf use)))
+             (when (lambda-var-p leaf)
+               (list leaf))))
+          ((combination-p use)
+           (mapcan #'collect-lvar-vars (basic-combination-args use)))
+          (t nil))))
+
+(defun find-active-let-lambda (node)
+  (declare (type node node))
+  (let ((home (node-home-lambda node)))
+    (loop for env = (node-lexenv node) then (lexenv-parent env)
+          while env
+          do (let ((l (lexenv-lambda env)))
+               (when l
+                 (unless (eq (lambda-home l) home)
+                   (return nil))
+                 (when (functional-kind-eq l let)
+                   (return l)))))))
+
+(defun add-variable-to-let-lambda (let-lambda v)
+  (declare (type clambda let-lambda)
+           (type lambda-var v))
+  (setf (lambda-var-home v) let-lambda)
+  (setf (lambda-vars let-lambda) (append (lambda-vars let-lambda) (list v)))
+  ;; Update the call to the LET lambda
+  (let* ((ref (car (leaf-refs let-lambda)))
+         (call (and ref
+                    (node-lvar ref)
+                    (lvar-dest (node-lvar ref)))))
+    (when (and call (combination-p call))
+      (let ((dummy-lvar (make-lvar)))
+        (setf (lvar-dest dummy-lvar) call)
+        (setf (basic-combination-args call)
+              (append (basic-combination-args call) (list dummy-lvar)))
+        (setf (lvar-dest dummy-lvar) call)))))
+
+;; Reuse of SYMBOL-VALUE of a special var would be nice,
+;; but SYMBOL-VALUE it is not represented as a call in IR1
+(define-load-time-global *elidable-memory-loads*
+    '(car cdr %instance-ref %raw-instance-ref/word %raw-instance-ref/signed-word
+      sap-ref-16 signed-sap-ref-16 sb-sys::%sap-ref-16-indexed sb-sys::%signed-sap-ref-16-indexed
+      sap-ref-32 signed-sap-ref-32 sb-sys::%sap-ref-32-indexed sb-sys::%signed-sap-ref-32-indexed
+      sap-ref-64 signed-sap-ref-64 sb-sys::%sap-ref-64-indexed sb-sys::%signed-sap-ref-64-indexed
+      sb-alien:deref
+      sb-alien:alien-sap))
+
+;;; Look for any node equivalent to MATCH consdering nodes in reverse starting at FROM.
+;;; Memory loads from the same object+slot or SAP+offset could be equivalent.
+;;; Nothing else can be equivalent (until I enhance this)
+(defun find-equivalent-node-backwards (match from)
+  (labels ((lvar-equivalent-p (l1 l2)
+             (declare (type lvar l1 l2))
+             (cond ((eq l1 l2) t)
+                   ((and (constant-lvar-p l1) (constant-lvar-p l2))
+                    (eql (lvar-value l1) (lvar-value l2)))
+                   (t
+                    (let ((u1 (principal-lvar-use l1))
+                          (u2 (principal-lvar-use l2)))
+                      (cond ((and (ref-p u1) (ref-p u2))
+                             (eq (ref-leaf u1) (ref-leaf u2)))
+                            ((and (combination-p u1) (combination-p u2)
+                                  (eq (basic-combination-kind u1) :known)
+                                  (eq (basic-combination-kind u2) :known))
+                             (combination-equivalent-p u1 u2))
+                            (t nil))))))
+           (combination-equivalent-p (c1 c2)
+             (declare (type combination c1 c2))
+             (and (eq (basic-combination-fun-info c1) (basic-combination-fun-info c2))
+                  (let ((args1 (basic-combination-args c1))
+                        (args2 (basic-combination-args c2)))
+                    (and (= (length args1) (length args2))
+                         (every #'lvar-equivalent-p args1 args2))))))
+    (do ((node from (ctran-use (node-prev node)))) ((null node))
+      (when (and (combination-p node)
+                 (eq (combination-kind node) :known)
+                 (node-lvar node)
+                 (combination-equivalent-p node match))
+        (return node))
+      (typecase node
+        ((or cset ref cast combination cif))
+        (t
+         ;; Return :FAIL to abort quickly. This could choose to fail if a non-flushable
+         ;; combination is seen, but for now I'm deferring that soundness check.
+         (return-from find-equivalent-node-backwards :fail))))))
+
+;;; Attmpt to find a COMBINATION equivalent to THIS preceding it in node order, the value
+;;; of which can be substituted for the call to THIS, actually making the substitution.
+;;; Looking backwards at most a few blocks tends to work well enough, and inportantly
+;;; limits the work. Scanning only the current block is inadequate as the example
+;;; in :LOOP-OVER-DEREF shows. The immediate predecessor is still not enough, because the
+;;; predecessor could have been split, leaving a tiny block where the only node is
+;;; a trivial operation.
+(defun try-reuse-expr-value (this)
+  (declare (type combination this))
+  (binding*
+      ((home-lambda (find-active-let-lambda this) :exit-if-null)
+       (lookback 0)
+       (c1
+        ;; In this block, explicitly go back a node so that FIND-BACKWARDS doesn't consider THIS
+        ;; as equivalent to itself. Failing that, try predecessor blocks, but only as long as
+        ;; pred is unique since we have no information about nodes that dominate THIS.
+        (or (find-equivalent-node-backwards this (ctran-use (node-prev this)))
+            (do ((pred (block-pred (node-block this))))
+                ((or (> lookback 3) (not (singleton-p pred))))
+              (incf lookback)
+              (let ((node (block-last (car pred))))
+                (when (null node) (return))
+                (awhen (find-equivalent-node-backwards this node) (return it))
+                (setq pred (block-pred (node-block node))))))
+        :exit-if-null)
+       (vars ; can't use :exit-if-null here because VARS can be and usually is NIL
+        (unless (eq c1 :fail)
+          (mapcan #'collect-lvar-vars (basic-combination-args c1)))))
+    (when (eq c1 :fail)
+      (return-from try-reuse-expr-value nil))
+    (labels ((all-flushable (ctran end-node)
+               (declare (ctran ctran) (type (or node null) end-node))
+               (loop (let ((node (ctran-next ctran)))
+                       (cond ((eq node end-node) (return t))
+                             ((not (ok-to-flush node)) (return nil))
+                             ((and (not end-node) (not (node-next node))) (return t)))
+                       (setq ctran (node-next node)))))
+             (ok-to-flush (node)
+               (cond ((set-p node) (not (member (set-var node) vars)))
+                     ((combination-p node) (flushable-combination-p node))
+                     ((basic-combination-p node) nil)
+                     ((ref-p node)
+                      (let ((leaf (ref-leaf node)))
+                        (if (and (global-var-p leaf)
+                                 (member (global-var-kind leaf) '(:special :global))
+                                 (not (always-boundp (leaf-source-name leaf) node))
+                                 (policy node (= safety 3)))
+                            nil
+                            t)))
+                     (t t)))) ; anything else the backwards search allowed is ok
+      ;; When lookback>0 it's possible for the equivalent node to be the final node
+      ;; of its block, in which case its NODE-NEXT is null.
+      (let* ((this-block (node-block this))
+             (pred (car (block-pred this-block))))
+        (unless (if (= lookback 0)
+                    (all-flushable (node-next c1) this)
+                    (and
+                     ;; Check prev block from C1 to its end of block, and current block up to THIS
+                     (acond ((node-next c1) (all-flushable it nil)) (t t))
+                     (all-flushable (block-start this-block) this)
+                     ;; All check all of one or both intervening blocks
+                     (or (< lookback 2)
+                         (all-flushable (block-start pred) nil))
+                     (or (< lookback 3)
+                         (all-flushable (block-start (car (block-pred pred))) nil))))
+          (return-from try-reuse-expr-value nil))))
+    ;; Substitute C1's result in for THIS
+    (binding* ((lvar-c1 (node-lvar c1) :exit-if-null)
+               (consumer-1 (lvar-dest lvar-c1) :exit-if-null)
+               (c2 this)
+               (lvar-c2 (node-lvar c2) :exit-if-null)
+               (v (make-lambda-var (gensym "REUSED-VAL")
+                                   :type (single-value-type (node-derived-type c1))))
+               (lvar-new (make-lvar)))
+      (add-variable-to-let-lambda home-lambda v)
+
+      ;; 1. Redirect consumer-1 to read from lvar-new
+      (substitute-lvar lvar-new lvar-c1)
+
+      (with-ir1-environment-from-node c1
+        ;; 2. Make C1 write to a new LVAR, and link it to a CSET on V
+        (let ((lvar-c1-new (make-lvar)))
+          (%delete-lvar-use c1)
+          (use-lvar c1 lvar-c1-new)
+          ;; 3. Create S1 (set V = lvar-c1-new) and insert after C1
+          (let ((s1 (make-set v lvar-c1-new)))
+            (setf (lvar-dest lvar-c1-new) s1)
+            (push s1 (basic-var-sets v))
+            (insert-node-after c1 s1))))
+
+      ;; 4. Insert ref1 before consumer-1, writing to lvar-new
+      (insert-ref-before v consumer-1 lvar-new)
+      ;; 5. Insert ref2 before C2, stealing C2's lvar
+      (insert-ref-before v c2 t)
+      ;; C2 is now dead and will be flushed by the caller!
+      t)))
+
 ;;; Do IR1 optimizations on a COMBINATION node.
 (defun ir1-optimize-combination (node &aux (show *show-transforms-p*))
   (declare (type combination node))
@@ -1143,17 +1417,27 @@
            (process-info ()
              (check-important-result node info)
              (check-proper-sequences node info)
-             (let ((fun (fun-info-derive-type info)))
-               (when fun
-                 (let ((res (funcall fun node)))
-                   (when res
-                     (when (eq show :derive-type)
-                       (show-type-derivation node res))
-                     (derive-node-type node (coerce-to-values res))
-                     (maybe-terminate-block node nil)))))))
+             (if (eq kind :unknown-keys)
+                 (when (ir1-attributep (fun-info-attributes info) mv-deriver)
+                   (let* ((known-types
+                            (loop repeat (combination-info node)
+                                  for arg in args
+                                  collect (lvar-derived-type arg))))
+                     (when known-types
+                       (let ((type (combination-derive-type-for-arg-types node known-types t)))
+                         (when type
+                           (derive-node-type node type))))))
+                 (let ((type (derive-combination-type node show)))
+                   (when type
+                     (derive-node-type node type)
+                     (when (eq (node-derived-type node) *empty-type*)
+                       (if (node-deleted node)
+                           (return-from ir1-optimize-combination))
+                       (maybe-terminate-block node nil)))))))
       (ecase kind
         (:local
          (let ((fun (combination-lambda node)))
+           (accumulate-optimistic-arg-types node fun)
            (if (functional-kind-eq fun let)
                (propagate-let-args node fun)
                (propagate-local-call-args node fun))))
@@ -1161,60 +1445,83 @@
          (clear-reoptimize-args))
         ((:full :unknown-keys)
          (clear-reoptimize-args)
-         (cond (info
+         (cond ((and info
+                     (eq kind :full))
                 ;; This is a known function marked NOTINLINE
                 (process-info))
                (t
+                (when info
+                  (process-info))
                 ;; Check against the DEFINED-TYPE unless TYPE is already good.
                 (let* ((fun (basic-combination-fun node))
                        (uses (lvar-uses fun))
                        (leaf (when (ref-p uses) (ref-leaf uses))))
-                  (multiple-value-bind (type defined-type)
-                      (cond ((global-var-p leaf)
-                             (values (leaf-type leaf) (leaf-defined-type leaf)))
-                            ((eq kind :unknown-keys)
-                             (values (lvar-fun-type fun t t) nil))
-                            (t
-                             (values nil nil)))
-                    (when (or (and (eq kind :unknown-keys)
-                                   (fun-type-p type))
-                              (and (fun-type-p defined-type)
-                                   (not (fun-type-p type))))
-                      (validate-call-type node type leaf)))
-                  (unless (eq (basic-combination-kind node) kind)
-                    (ir1-optimize-combination node))))))
+                  (cond ((consp uses)
+                         (loop with union
+                               for use in uses
+                               do
+                               (if (ref-p use)
+                                   (let ((type (node-fun-type use)))
+                                     (if (fun-type-p type)
+                                         (let ((return (fun-type-returns type)))
+                                           (setf union
+                                                 (if union
+                                                     (values-type-union union return)
+                                                     return)))
+                                         (return)))
+                                   (return))
+                               finally (derive-node-type node union)))
+                        (t
+                         (multiple-value-bind (type defined-type)
+                             (cond ((global-var-p leaf)
+                                    (values (leaf-type leaf) (leaf-defined-type leaf)))
+                                   ((eq kind :unknown-keys)
+                                    (values (lvar-fun-type fun t t) nil))
+                                   (t
+                                    (values nil nil)))
+                           (when (or (and (eq kind :unknown-keys)
+                                          (fun-type-p type))
+                                     (and (fun-type-p defined-type)
+                                          (not (fun-type-p type))))
+                             (validate-call-type node type leaf)))
+                         (unless (eq (basic-combination-kind node) kind)
+                           (ir1-optimize-combination node))))))))
         (:known
          (aver info)
          (clear-reoptimize-args)
          (process-info)
          (unless (eq (combination-kind node) :error) ;; caused by derive-type
-           (let ((attr (fun-info-attributes info)))
-             (when (and (constant-fold-call-p node)
-                        (constant-fold-call node))
-               (return-from ir1-optimize-combination))
-             (when (fold-call-derived-to-constant node)
-               (return-from ir1-optimize-combination))
-             (when (and (ir1-attributep attr commutative)
-                        (= (length args) 2)
-                        (constant-lvar-p (first args))
-                        (not (constant-lvar-p (second args))))
-               (setf (basic-combination-args node) (nreverse args))))
-
+           (cond ((constant-fold-call node)
+                  (return-from ir1-optimize-combination))
+                 ((not (flushable-combination-p node)))
+                 ((and (not (node-tail-p node))
+                       (not (node-lvar node)))
+                  (return-from ir1-optimize-combination (flush-node node)))
+                 ((fold-call-derived-to-constant node)
+                  (return-from ir1-optimize-combination)))
+           (when (and (ir1-attributep (fun-info-attributes info) commutative)
+                      (= (length args) 2)
+                      (constant-lvar-p (first args))
+                      (not (constant-lvar-p (second args))))
+             (setf (basic-combination-args node) (nreverse args)))
            (let ((optimizer (fun-info-optimizer info)))
-             (unless (and optimizer (funcall optimizer node))
-               (dolist (x (fun-info-transforms info))
-                 (when (eq show :all)
-                   (let* ((lvar (basic-combination-fun node))
-                          (fname (lvar-fun-name lvar t)))
-                     (format *trace-output*
-                             "~&trying transform ~s for ~s"
-                             (transform-type x) fname)))
-                 (unless (ir1-transform node x show)
+             (if (and optimizer (funcall optimizer node))
+                 (when (and (node-reoptimize node)
+                            (not (node-deleted node)))
+                   (setf (node-reoptimize node) nil)
+                   (ir1-optimize-combination node))
+                 (dolist (x (fun-info-transforms info))
                    (when (eq show :all)
-                     (format *trace-output*
-                             "~&quitting because IR1-TRANSFORM result was NIL"))
-                   (return))))))))))
-  (values))
+                     (let* ((lvar (basic-combination-fun node))
+                            (fname (lvar-fun-name lvar t)))
+                       (format *trace-output*
+                               "~&trying transform ~s for ~s"
+                               (transform-type x) fname)))
+                   (unless (ir1-transform node x show)
+                     (when (eq show :all)
+                       (format *trace-output*
+                               "~&quitting because IR1-TRANSFORM result was NIL"))
+                     (return)))))))))))
 
 (defun xep-tail-combination-p (node)
   (and (combination-p node)
@@ -1240,27 +1547,25 @@
 ;;;
 ;;; Why do we need to consider LVAR type? -- APD, 2003-07-30
 (defun maybe-terminate-block (node ir1-converting-not-optimizing-p)
-  (declare (type (or basic-combination cast ref) node))
-  (let* ((block (node-block node))
-         (lvar (node-lvar node))
-         (ctran (node-next node))
-         (tail (component-tail (block-component block)))
-         (succ (first (block-succ block))))
-    (declare (ignore lvar))
-    (unless (or (and (eq node (block-last block)) (eq succ tail))
-                (block-delete-p block)
-                (node-tail-p node)
-                ;; Even if the combination will never return, don't
-                ;; terminate if this is the tail call of a XEP: doing
-                ;; that would inhibit TCO.
-                (xep-tail-combination-p node)
-                ;; Do not consider the block for termination if this
-                ;; is a LET-like combination, since the successor of
-                ;; this node is the body of the LET.
-                (and (combination-p node)
-                     (eq (combination-kind node) :local)
-                     (functional-somewhat-letlike-p (combination-lambda node))))
-      (when (eq (node-derived-type node) *empty-type*)
+  (declare (type node node))
+  (when (eq (node-derived-type node) *empty-type*)
+    (let* ((block (node-block node))
+           (ctran (node-next node))
+           (tail (component-tail (block-component block)))
+           (succ (first (block-succ block))))
+      (unless (or (and (eq node (block-last block)) (eq succ tail))
+                  (block-delete-p block)
+                  (node-tail-p node)
+                  ;; Even if the combination will never return, don't
+                  ;; terminate if this is the tail call of a XEP: doing
+                  ;; that would inhibit TCO.
+                  (xep-tail-combination-p node)
+                  ;; Do not consider the block for termination if this
+                  ;; is a LET-like combination, since the successor of
+                  ;; this node is the body of the LET.
+                  (and (combination-p node)
+                       (eq (combination-kind node) :local)
+                       (functional-somewhat-letlike-p (combination-lambda node))))
         (cond (ir1-converting-not-optimizing-p
                (cond
                  ((block-last block)
@@ -1317,6 +1622,11 @@
        (values nil nil))
       (unknown-keys
        (setf (basic-combination-kind call) :unknown-keys)
+       (when leaf
+         (let ((info (info :function :info (leaf-%source-name leaf))))
+           (when info
+             (setf (basic-combination-fun-info call) info
+                   (basic-combination-info call) unknown-keys)))) ;; first unknown arg
        (values leaf nil))
       ((eq inlinep 'notinline)
        (let ((info (info :function :info (leaf-source-name leaf))))
@@ -1344,6 +1654,11 @@
        (with-ir1-environment-from-node call
          (let ((fun (defined-fun-functional leaf)))
            (cond ((or (not fun)
+                      ;; Type propagation might have already made
+                      ;; changes to the previously inlined function.
+                      ;; Don't try to detect whether something has
+                      ;; changed and inline again.
+                      (boundp '*component-being-compiled*)
                       ;; It has already been processed by locall,
                       ;; inline again.
                       (not (functional-kind-eq fun nil)))
@@ -1353,7 +1668,12 @@
                   (let* ((*inline-expansions*
                            (register-inline-expansion leaf call))
                          (res (ir1-convert-inline-expansion leaf inlinep)))
-                    (setf (defined-fun-functional leaf) res)
+                    (when (or (eq inlinep 'maybe-inline)
+                              (policy call
+                                  (or (< speed space)
+                                      (< speed compilation-speed))))
+                      ;; Expand once
+                      (setf (defined-fun-functional leaf) res))
                     (change-ref-leaf ref res)
                     (unless ir1-converting-not-optimizing-p
                       (locall-analyze-component *current-component*))))
@@ -1446,16 +1766,54 @@
       (:full
        (multiple-value-bind (leaf info)
            (multiple-value-bind (type name leaf asserted) (lvar-fun-type fun-lvar)
-             (declare (ignore name))
-             (validate-call-type call type leaf nil asserted))
-         (cond ((functional-p leaf)
-                (convert-call-if-possible
-                 (lvar-uses (basic-combination-fun call))
-                 call))
+             (declare (ignorable name asserted))
+             (when (and (functional-p leaf)
+                        (cast-p (lvar-uses fun-lvar))
+                        (atom (lvar-uses (cast-value (lvar-uses fun-lvar)))))
+               ;; Delete the cast for the call to be inlined,
+               ;; validate-call-type will transfer the types onto the arguments.
+               (setf (leaf-where-from leaf) :declared-verify)
+               (delete-cast (lvar-uses fun-lvar)))
+             (validate-call-type call type leaf nil
+                                 (or asserted
+                                     (policy call (zerop type-check))
+                                     #+sb-xc-host t
+                                     ;; Trust types coming from the system structures
+                                     (let ((source (lvar-uses fun-lvar)))
+                                       (and (combination-p source)
+                                            (lvar-fun-is (combination-fun source) '(%instance-ref))
+                                            (let ((type (lvar-type (car (combination-args source)))))
+                                              (and (structure-classoid-p type)
+                                                   (let ((package (sb-xc:symbol-package (classoid-name type))))
+                                                     (or (eq package *cl-package*)
+                                                         (and package (system-package-p package)))))))))))
+         (cond ((listp (lvar-uses fun-lvar))
+                (loop for use in (lvar-uses fun-lvar)
+                      do (when (ref-p use)
+                           (let* ((leaf (ref-leaf use))
+                                  (type (leaf-type leaf)))
+                             (when (and (fun-type-p type)
+                                        (lambda-p leaf)
+                                        (functional-kind-eq leaf external)
+                                        (let ((arg-count (length (combination-args call))))
+                                          (block nil
+                                            (map-callers (lambda (caller)
+                                                           (unless (= arg-count (length (combination-args caller)))
+                                                             (return)))
+                                                         leaf
+                                                         :not-a-caller (lambda () (return)))
+                                            t)))
+                               (disable-arg-count-checking leaf type (length (combination-args call))))))))
+               ((functional-p leaf)
+                   (convert-call-if-possible
+                    (lvar-uses (basic-combination-fun call))
+                    call))
                ((not leaf))
                ((and (global-var-p leaf)
                      (eq (global-var-kind leaf) :global-function)
                      (leaf-has-source-name-p leaf)
+                     (or (not (defined-fun-p leaf))
+                         (not (eq (defined-fun-inlinep leaf) 'notinline)))
                      (or (info :function :source-transform (leaf-source-name leaf))
                          (and info
                               (ir1-attributep (fun-info-attributes info)
@@ -1470,7 +1828,7 @@
                                      (,@(if (symbolp name)
                                             `(,name)
                                             `(funcall #',name))
-                                        ,@dummies))
+                                      ,@dummies))
                                   (leaf-source-name leaf)
                                   nil))))))))
   (values))
@@ -1504,9 +1862,8 @@
          (fun (transform-function transform))
          (constrained (fun-type-p type))
          (table (component-failed-optimizations *component-being-compiled*))
-         (flame (case (transform-important transform)
-                  ((t) (policy node (>= speed inhibit-warnings)))
-                  (:slightly (policy node (> speed inhibit-warnings)))))
+         (flame (and (transform-important transform)
+                     (policy node (> speed inhibit-warnings))))
          (*compiler-error-context* node)
          (policy-test (transform-policy transform)))
     (cond ((and policy-test
@@ -1518,7 +1875,7 @@
                  (let ((new-form (funcall fun node))
                        (fun-name (combination-fun-source-name node)))
                    (when (show-transform-p show fun-name)
-                     (show-transform "ir" fun-name new-form node))
+                     (show-transform "ir" fun-name new-form node transform))
                    (transform-call node new-form fun-name))
                  (values :none nil))
              (ecase severity
@@ -1576,29 +1933,35 @@
 (defun abort-ir1-transform (&rest args)
   (throw 'give-up-ir1-transform (values :aborted args)))
 
-(defvar *delayed-ir1-transforms*)
+;;; Wait for the next component-reoptimize-counter
+(defun delay-ir1-optimizer (node reason)
+  (let* ((delay (basic-combination-delay-to node))
+         (component *component-being-compiled*)
+         (reoptimize-counter (component-reoptimize-counter component))
+         (phase-counter (component-phase-counter component)))
+    (aver (eq component (node-component node)))
+    (ecase reason
+      (:constraint
+       (unless (> phase-counter 0) ;; There will be no more constraint-propagate
+         (let ((constraint-delay (ldb (byte 8 0) delay)))
+           (cond ((= constraint-delay 255)
+                  (push node *ir1-transforms-after-constraints*)
+                  (setf (basic-combination-delay-to node)
+                        (dpb reoptimize-counter (byte 8 0) delay))
+                  t)
+                 ((= constraint-delay reoptimize-counter))))))
+      (:ir1-phases
+       (let ((ir1-phases-delay (ldb (byte 8 8) delay)))
+         (cond ((= ir1-phases-delay 255)
+                (push node *ir1-transforms-after-ir1-phases*)
+                (setf (basic-combination-delay-to node)
+                      (dpb phase-counter (byte 8 8) delay))
+                t)
+               ((= ir1-phases-delay phase-counter))))))))
 
-(defun delay-ir1-transform (node &rest reasons)
-  (let ((assoc (assoc node *delayed-ir1-transforms*)))
-    (cond ((not assoc)
-           (setf *delayed-ir1-transforms*
-                 (acons node reasons *delayed-ir1-transforms*))
-           (throw 'give-up-ir1-transform :delayed))
-          ((cdr assoc)
-           (dolist (reason reasons)
-             (pushnew reason (cdr assoc)))
-           (throw 'give-up-ir1-transform :delayed)))))
-
-(defun delay-ir1-optimizer (node &rest reasons)
-  (let ((assoc (assoc node *delayed-ir1-transforms*)))
-    (cond ((not assoc)
-           (setf *delayed-ir1-transforms*
-                 (acons node reasons *delayed-ir1-transforms*))
-           t)
-          ((cdr assoc)
-           (dolist (reason reasons)
-             (pushnew reason (cdr assoc)))
-           t))))
+(defun delay-ir1-transform (node reason)
+  (when (delay-ir1-optimizer node reason)
+    (throw 'give-up-ir1-transform :delayed)))
 
 ;;; Poor man's catching and resignalling
 ;;; Implicit %GIVE-UP macrolet will resignal the give-up "condition"
@@ -1619,26 +1982,14 @@
                                                                 ,',args))))
               ,@gave-up-body)))))))
 
-;;; Clear any delayed transform with no reasons - these should have
-;;; been tried in the last pass. Then remove the reason from the
-;;; delayed transform reasons, and if any become empty then set
-;;; reoptimize flags for the node. Return true if any transforms are
-;;; to be retried.
-(defun retry-delayed-ir1-transforms (reason)
-  (setf *delayed-ir1-transforms*
-        (remove-if-not #'cdr *delayed-ir1-transforms*))
+(defun retry-delayed-ir1-transforms (nodes)
   (let ((reoptimize nil))
-    (dolist (assoc *delayed-ir1-transforms*)
-      (let ((reasons (remove reason (cdr assoc))))
-        (setf (cdr assoc) reasons)
-        (unless reasons
-          (let ((node (car assoc)))
-            (unless (node-deleted node)
-              (setf reoptimize t)
-              (setf (node-reoptimize node) t)
-              (let ((block (node-block node)))
-                (setf (block-reoptimize block) t)
-                (reoptimize-component (block-component block) :maybe)))))))
+    (dolist (node nodes)
+      (unless (node-deleted node)
+        (setf reoptimize t)
+        (setf (node-reoptimize node) t)
+        (let ((block (node-block node)))
+          (setf (block-reoptimize block) t))))
     reoptimize))
 
 ;;; Take the lambda-expression RES, IR1 convert it in the proper
@@ -1655,12 +2006,6 @@
   (declare (type combination call) (list res))
   (aver (and (legal-fun-name-p source-name)
              (not (eql source-name '.anonymous.))))
-  ;; Try and DXify downward funargs before any transformation happens
-  ;; so that we get the right scoping information.
-  (when source-name
-    (let ((dxable-args (fun-name-dx-args source-name)))
-      (when dxable-args
-        (dxify-downward-funargs call dxable-args source-name))))
   (node-ends-block call)
   (setf (combination-lexenv call)
         (make-lexenv :default (combination-lexenv call)
@@ -1782,35 +2127,77 @@
             (ir1-attributep attributes foldable)
             (not (ir1-attributep attributes call)))))))
 
-;;; Return T if the function is foldable and if it's marked as CALL
-;;; all function arguments are FOLDABLE too.
-(defun constant-fold-call-p (combination)
-  (let* ((info (basic-combination-fun-info combination))
-         (attr (fun-info-attributes info))
-         (args (basic-combination-args combination)))
-    (cond ((not (ir1-attributep attr foldable))
-           nil)
-          ((ir1-attributep attr call)
-           (map-combination-args-and-types
-            (lambda (arg type lvars &optional annotation)
-              (declare (ignore type lvars))
-              (unless (if (eql (car annotation) 'function-designator)
-                          (let ((fun (or (lvar-fun-name arg t)
-                                         (and (constant-lvar-ignore-types-p arg)
-                                              (lvar-value arg)))))
-                            (and fun
-                                 (constant-fold-arg-p fun)))
-                          (constant-lvar-ignore-types-p arg))
-                (return-from constant-fold-call-p)))
-            combination
-            :info info
-            :unknown-keys-fun
-            (lambda (lvars)
-              (declare (ignore lvars))
-              (return-from constant-fold-call-p)))
-           t)
-          (t
-           (every #'constant-lvar-ignore-types-p args)))))
+(defun constant-fold-call (combination)
+  (when (node-lvar combination)
+    (let* ((info (basic-combination-fun-info combination))
+           (attr (fun-info-attributes info))
+           (args (basic-combination-args combination)))
+      (cond ((not (or (ir1-attributep attr foldable)
+                      (and (ir1-attributep attr foldable-read-only)
+                           ;; (car (list 1)) => (car '(1))
+                           (block nil
+                             (map-refs
+                              (lambda (dest lvar)
+                                (unless (and (combination-p dest)
+                                             (eq (combination-kind dest) :known)
+                                             (let* ((info (combination-fun-info dest))
+                                                    (read-only (fun-info-read-only-args info)))
+                                               (when read-only
+                                                 (logbitp (position lvar (combination-args dest))
+                                                          read-only))))
+                                  (return)))
+                              (node-lvar combination)
+                              :leaf-set (lambda () (return))
+                              :cast t)
+                             t))))
+             nil)
+            ((ir1-attributep attr call)
+             (map-combination-args-and-types
+              (lambda (arg type lvars &optional annotation)
+                (declare (ignore type lvars))
+                (unless (if (eql (car annotation) 'function-designator)
+                            (let ((fun (or (lvar-fun-name arg t)
+                                           (and (constant-lvar-ignore-types-p arg)
+                                                (lvar-value arg t)))))
+                              (and fun
+                                   (constant-fold-arg-p fun)))
+                            (constant-lvar-ignore-types-p arg))
+                  (return-from constant-fold-call)))
+              combination
+              :info info
+              :unknown-keys-fun
+              (lambda (lvars)
+                (declare (ignore lvars))
+                (return-from constant-fold-call)))
+             (%constant-fold-call combination))
+            (t
+             (let (mu-constant
+                   mv-bind
+                   mv-bind-nth)
+               (when (loop for arg in args
+                           for uses = (lvar-uses arg)
+                           always (cond ((atom uses)
+                                         (or (constant-lvar-ignore-types-p arg)
+                                             (and (not mu-constant)
+                                                  (ref-p uses)
+                                                  (not (cdr (leaf-refs (ref-leaf uses))))
+                                                  (multiple-value-bind (uses nth-value) (mv-principal-lvar-ref-use arg t t)
+                                                    (when (and nth-value
+                                                               (listp uses)
+                                                               (loop for use in uses
+                                                                     always (and (combination-is use '(values))
+                                                                                 (constant-ref-p
+                                                                                  (lvar-uses (nth nth-value (combination-args use)))))))
+                                                      (setf mu-constant arg
+                                                            mv-bind uses
+                                                            mv-bind-nth nth-value))))))
+                                        ((and (not mu-constant)
+                                              (loop for use in uses
+                                                    always (constant-ref-p use)))
+                                         (setf mu-constant arg))))
+                 (if mu-constant
+                     (%constant-fold-call-multiple-uses combination mu-constant mv-bind mv-bind-nth)
+                     (%constant-fold-call combination)))))))))
 
 ;;; Replace a call to a foldable function of constant arguments with
 ;;; the result of evaluating the form. If there is an error during the
@@ -1819,13 +2206,13 @@
 ;;;
 ;;; If there is more than one value, then we transform the call into a
 ;;; VALUES form.
-(defun constant-fold-call (call)
+(defun %constant-fold-call (call)
   (flet ((value (lvar)
            (if (lvar-p lvar)
                (let ((name (lvar-fun-name lvar t)))
                  (if name
                      (fdefinition name)
-                     (lvar-value lvar)))
+                     (lvar-value lvar t)))
                lvar)))
     (let* ((fun-name (lvar-fun-name (combination-fun call) t))
            (type (info :function :type fun-name))
@@ -1834,52 +2221,158 @@
                             (resolve-key-args args type)
                             args)))
            (args (mapcar #'value lvar-args))
-           (folder (fun-info-folder (combination-fun-info call))))
-      (multiple-value-bind (values win) (careful-call (or folder
-                                                          fun-name)
-                                                      args)
-        (cond ((not win)
-               ;; Ignore errors from dedicated folders, in lieu of adding fun-info-fold-p.
-               (unless folder
-                 (setf (combination-kind call) :error
-                       (combination-info call)
-                       (list #'compiler-style-warn "Lisp error during constant folding:~%~A" values))
+           (info (combination-fun-info call))
+           (folder (fun-info-folder info))
+           (fold-p (fun-info-fold-p info)))
+      (when (or (not fold-p)
+                (apply fold-p args))
+       (multiple-value-bind (values win ignore) (careful-call (or folder
+                                                           fun-name)
+                                                       args)
+         (cond ((not win)
+                ;; Ignore errors from dedicated folders, in lieu of adding fun-info-fold-p.
+                (unless (or folder
+                            ignore)
+                  (setf (combination-kind call) :error
+                        (combination-info call)
+                        (list #'compiler-style-warn "Lisp error during constant folding:~%~A" values))
+                  t))
+               ((and (proper-list-of-length-p values 1))
+                (replace-combination-with-constant (first values) call))
+               (t
+                (let ((dummies (make-gensym-list (length args))))
+                  (transform-call
+                   call
+                   `(lambda ,dummies
+                      (declare (ignore ,@dummies))
+                      (values ,@(mapcar (lambda (x)
+                                          (let ((lvar
+                                                  (find x lvar-args :key #'value)))
+                                            ;; Don't lose any annotations
+                                            (if (and lvar
+                                                     (lvar-annotations lvar))
+                                                `(with-annotations ,(lvar-annotations lvar) ',x)
+                                                `',x)))
+                                        values)))
+                   fun-name))
+                t)))))))
+;; fold
+;; (1+ (if a 1 2))
+;; to
+;; (if a 2 3)
+(defun %constant-fold-call-multiple-uses (call multi-use-lvar mv-bind nth-value)
+  (flet ((value (lvar)
+           (if (lvar-p lvar)
+               (let ((name (lvar-fun-name lvar t)))
+                 (if name
+                     (fdefinition name)
+                     (lvar-value lvar t)))
+               lvar))
+         (ref-value (ref)
+           (let ((name (ref-fun-name ref t)))
+             (if name
+                 (fdefinition name)
+                 (constant-value (ref-leaf ref))))))
+    (with-ir1-environment-from-node call
+      (let* ((fun-name (lvar-fun-name (combination-fun call) t))
+             (args (combination-args call))
+             (info (combination-fun-info call))
+             (fun-info-folder (fun-info-folder info))
+             (folder (or fun-info-folder fun-name))
+             (fold-p (fun-info-fold-p info))
+             mv
+             single-value-mv
+             (single-value-p (lvar-single-value-p (node-lvar call)))
+             (values (loop for use in (or mv-bind
+                                          (lvar-uses multi-use-lvar))
+                           for constants = (loop for arg in args
+                                                 collect (if (eq arg multi-use-lvar)
+                                                             (if mv-bind
+                                                                 (value (nth nth-value (combination-args use)))
+                                                                 (ref-value use))
+                                                             (value arg)))
+                           do
+                           (when fold-p
+                             (unless (apply fold-p constants)
+                               (return-from %constant-fold-call-multiple-uses)))
+                           collect
+                           (multiple-value-bind (values win) (careful-call folder constants)
+                             (unless win
+                               (return-from %constant-fold-call-multiple-uses))
+                             (cond ((= (length values) 1))
+                                   (single-value-p
+                                    (setf single-value-mv t))
+                                   (mv-bind
+                                    (return-from %constant-fold-call-multiple-uses))
+                                   (t
+                                    (setf mv t)))
+                             (cons
+                              values
+                              (list* fun-name constants))))))
+        (cond (mv
+               (when (loop for ref in (lvar-uses multi-use-lvar)
+                           always (almost-immediately-used-p multi-use-lvar ref :flushable t
+                                                                                :no-multiple-value-lvars t))
+                 (loop for ref in (lvar-uses multi-use-lvar)
+                       for (value) in values
+                       do
+                       (replace-node ref `(values ,@(loop for v in value
+                                                          collect (list 'quote v))))
+                       (delete-ref ref))
+                 (erase-lvar-type multi-use-lvar)
+                 (use-lvar (insert-cast-after call multi-use-lvar *wild-type* **zero-typecheck-policy** nil t)
+                           (node-lvar call))
+                 (flush-dest (combination-fun call))
+                 (dolist (arg args)
+                   (unless (eq arg multi-use-lvar)
+                     (flush-dest arg)))
+                 (unlink-node call)
                  t))
-              ((and (proper-list-of-length-p values 1))
-               (replace-combination-with-constant (first values) call)
-               t)
               (t
-               (let ((dummies (make-gensym-list (length args))))
-                 (transform-call
-                  call
-                  `(lambda ,dummies
-                     (declare (ignore ,@dummies))
-                     (values ,@(mapcar (lambda (x)
-                                         (let ((lvar
-                                                 (find x lvar-args :key #'value)))
-                                           ;; Don't lose any annotations
-                                           (if (and lvar
-                                                    (lvar-annotations lvar))
-                                               `(with-annotations ,(lvar-annotations lvar) ',x)
-                                               `',x)))
-                                       values)))
-                  fun-name))
+               (cond (mv-bind
+                      (loop for use in mv-bind
+                            for values-arg = (nth nth-value (combination-args use))
+                            for ref = (lvar-uses values-arg)
+                            for ((value) . source) in values
+                            do
+                            (push source (node-source-path ref))
+                            (change-ref-leaf ref (find-constant value)
+                                             :recklessly t)
+                            (erase-lvar-type values-arg)))
+                     (t
+                      (loop for ref in (lvar-uses multi-use-lvar)
+                            for ((value) . source) in values
+                            do (push source (node-source-path ref))
+                               (change-ref-leaf ref (find-constant value)
+                                                :recklessly t))
+                      (erase-lvar-type multi-use-lvar)))
+               (when single-value-mv
+                 (replace-node-type call (lvar-derived-type multi-use-lvar))
+                 (principal-lvar-single-valuify (node-lvar call)))
+               (let ((ll (make-gensym-list (length args))))
+                 (transform-call call
+                                 `(lambda ,ll
+                                    (declare (ignorable ,@ll))
+                                    ,(nth (position multi-use-lvar args) ll))
+                                 fun-name))
                t))))))
 
 (defun fold-call-derived-to-constant (call)
-  (when (flushable-combination-p call)
-    (let ((type (node-derived-type call)))
-      (when (type-single-value-p type)
-        (multiple-value-bind (single-p value) (type-singleton-p (single-value-type type))
-          (when single-p
-            (replace-combination-with-constant value call)))))))
+  (let ((type (node-derived-type call)))
+    (when (type-single-value-p type)
+      (multiple-value-bind (single-p value) (type-singleton-p (single-value-type type))
+        (when single-p
+          (replace-combination-with-constant value call))))))
 
 ;;;; local call optimization
 
 (declaim (start-block ir1-optimize-set constant-reference-p delete-let
                       propagate-let-args propagate-local-call-args
                       propagate-to-refs propagate-from-sets
-                      ir1-optimize-mv-combination))
+                      converged-type-of-combination
+                      maybe-infer-iteration-var-type
+                      ir1-optimize-mv-combination
+                      substitute-single-use-lvar iteration-step-values))
 
 ;;; Propagate TYPE to LEAF and its REFS, marking things changed.
 ;;;
@@ -1897,7 +2390,7 @@
                 (and (cdr refs)
                      (eq :declared (leaf-where-from leaf))
                      (type-needs-conservation-p var-type)))
-      (let ((int (type-approx-intersection2 var-type type)))
+      (let ((int (type-intersection var-type type)))
         ;; Can't use type/=, which gives up on hairy types.
         (unless (type= int var-type)
           (setf (leaf-type leaf) int)
@@ -1913,36 +2406,39 @@
 
 ;;; Turn (or (integer 1 1) (integer 3 3)) to (integer 1 3)
 (defun weaken-numeric-union-type (type)
-  (if (union-type-p type)
-      (let ((low  nil)
-            (high nil)
-            class
-            (format :no))
-        (dolist (part (union-type-types type)
-                      (make-numeric-type :class class
-                                         :format format
-                                         :low low
-                                         :high high))
-          (unless (and (numeric-type-real-p part)
-                       (if class
-                           (eql (numeric-type-class part) class)
-                           (setf class (numeric-type-class part)))
-                       (cond ((eq format :no)
-                              (setf format (numeric-type-format part))
-                              t)
-                             ((eql (numeric-type-format part) format))))
-            (return type))
-          (let ((this-low (numeric-type-low part))
-                (this-high (numeric-type-high part)))
-            (unless (and this-low this-high)
-              (return type))
-            (when (consp this-low)
-              (setf this-low (car this-low)))
-            (when (consp this-high)
-              (setf this-high (car this-high)))
-            (setf low  (sb-xc:min this-low  (or low  this-low))
-                  high (sb-xc:max this-high (or high this-high))))))
-      type))
+  (cond ((union-type-p type)
+         (let ((low  nil)
+               (high nil)
+               class
+               (format :no))
+           (dolist (part (union-type-types type)
+                         (make-numeric-union-type :class class
+                                                  :format format
+                                                  :low low
+                                                  :high high))
+             (unless (and (numeric-type-real-p part)
+                          (if class
+                              (eql (numeric-type-class part) class)
+                              (setf class (numeric-type-class part)))
+                          (cond ((eq format :no)
+                                 (setf format (numeric-type-format part))
+                                 t)
+                                ((eql (numeric-type-format part) format))))
+               (return type))
+             (let ((this-low (numeric-type-low part))
+                   (this-high (numeric-type-high part)))
+               (unless (and this-low this-high)
+                 (return type))
+               (when (consp this-low)
+                 (setf this-low (car this-low)))
+               (when (consp this-high)
+                 (setf this-high (car this-high)))
+               (setf low  (sb-xc:min this-low  (or low  this-low))
+                     high (sb-xc:max this-high (or high this-high)))))))
+        ((typep type 'numeric-union-type)
+         (sb-kernel::weaken-numeric-union  type))
+        (t
+         type)))
 
 ;;; Iteration variable: only SETQs of the form:
 ;;;
@@ -1955,35 +2451,17 @@
 ;;;
 ;;; such that the modifications either all increment or all decrement
 ;;; VAR.
-(declaim (inline %inc-or-dec-p))
-(defun %inc-or-dec-p (node)
-  (and (combination-p node)
-       (eq (combination-kind node) :known)
-       (fun-info-p (combination-fun-info node))
-       (not (node-to-be-deleted-p node))
-       (let ((source-name (uncross (combination-fun-source-name node))))
-         (when (memq source-name '(- +))
-           source-name))))
-
-(defun %analyze-set-uses (sets var initial-type)
+(defun %analyze-set-uses (values var initial-type)
   (let ((some-plusp nil)
         (some-minusp nil)
         (set-types '())
         (every-set-type-suitable-p t))
-    (dolist (set sets)
-      (let* ((set-use (principal-lvar-use (set-value set)))
-             (function (%inc-or-dec-p set-use)))
-        (unless function ; every use must be + or -
+    (dolist (value values)
+      (multiple-value-bind (steps function) (iteration-step-values value var)
+        (unless function ; every value must be ({+,-} VAR STEP)
           (return-from %analyze-set-uses nil))
-        (let ((args (basic-combination-args set-use)))
-          ;; Every use must be of the form ({+,-} VAR STEP).
-          (unless (and (proper-list-of-length-p args 2 2)
-                       (let ((first (principal-lvar-use (first args))))
-                         (and (ref-p first)
-                              (eq (ref-leaf first) var))))
-            (return-from %analyze-set-uses nil))
-          (let ((step-type (weaken-numeric-union-type (lvar-type (second args))))
-                (set-type (weaken-numeric-union-type (lvar-type (set-value set)))))
+        (dolist (step steps)
+          (let ((step-type (weaken-numeric-union-type (lvar-type step))))
             ;; In ({+,-} VAR STEP), the type of STEP must be a numeric
             ;; type matching INITIAL-TYPE.
             (unless (and (numeric-type-p step-type)
@@ -2008,34 +2486,28 @@
                     ((or (and (eq function '-) non-negative-p)
                          (and (eq function '+) non-positive-p))
                      (setf some-minusp t))
-                    (t ; Can't tell direction
-                     (setf some-plusp t some-minusp t))))
-            ;; Ultimately, the derived types of the sets must match
-            ;; INITIAL-TYPE if we are going to derive new bounds.
-            (unless (and (numeric-type-p set-type)
-                         (numtype-aspects-eq set-type initial-type))
-              (setf every-set-type-suitable-p nil))
-            (push set-type set-types)))))
+                    (t                    ; Can't tell direction
+                     (setf some-plusp t some-minusp t))))))
+        (let ((set-type (weaken-numeric-union-type (lvar-type value))))
+          ;; Ultimately, the derived types of the stepped values must
+          ;; match INITIAL-TYPE if we are going to derive new bounds.
+          (unless (and (numeric-type-p set-type)
+                       (numtype-aspects-eq set-type initial-type))
+            (setf every-set-type-suitable-p nil))
+          (push set-type set-types))))
     (values (cond ((and some-plusp (not some-minusp)) '+)
                   ((and some-minusp (not some-plusp)) '-)
                   (t '*))
             set-types every-set-type-suitable-p)))
 
-(defun sets-numeric-contagion (sets var initial-type)
+(defun sets-numeric-contagion (values var initial-type)
   (let (union)
-    (dolist (set sets)
-      (let* ((set-use (principal-lvar-use (set-value set)))
-             (function (%inc-or-dec-p set-use)))
-        (unless function                ; every use must be + or -
+    (dolist (value values)
+      (multiple-value-bind (steps function) (iteration-step-values value var)
+        (unless function                ; every value must be ({+,-} VAR STEP)
           (return-from sets-numeric-contagion nil))
-        (let ((args (basic-combination-args set-use)))
-          ;; Every use must be of the form ({+,-} VAR STEP).
-          (unless (and (proper-list-of-length-p args 2 2)
-                       (let ((first (principal-lvar-use (first args))))
-                         (and (ref-p first)
-                              (eq (ref-leaf first) var))))
-            (return-from sets-numeric-contagion nil))
-          (let ((step-type (lvar-type (second args))))
+        (dolist (step steps)
+          (let ((step-type (lvar-type step)))
             (setf union (if union
                             (type-union union step-type)
                             step-type))))))
@@ -2044,12 +2516,42 @@
                                    ;; Adding integers will produce integers
                                    :rational nil))))
 
-(defun maybe-infer-iteration-var-type (var initial-type)
-  (binding* ((sets (lambda-var-sets var) :exit-if-null)
+;;; If VALUE is computed by a chain of ({+,-} VAR STEP) operations,
+;;; return the STEP lvars and which function they use. VALUE is the
+;;; lvar the new value arrives on: the value of a SETQ, or the
+;;; argument a local call passes to VAR's own parameter position.
+(defun iteration-step-values (value var)
+  (labels ((walk (value seen)
+             (combination-match2 ((lvar-uses value) :transform nil)
+               ((:or ((:or + :name function) x step) ;; commutative
+                     ((:or - :name function) x step))
+                (let ((x-use (principal-lvar-use x)))
+                  (when (ref-p x-use)
+                    (let ((x-leaf (ref-leaf x-use)))
+                      (cond ((eq x-leaf var)
+                             (return-from walk
+                               (values (list step) function)))
+                            ((and (lambda-var-p x-leaf)
+                                  (not (memq x-leaf seen)))
+                             (let ((next (lambda-var-ref-lvar x-use)))
+                               (when next
+                                 (multiple-value-bind (steps inner-function)
+                                     (walk next (cons x-leaf seen))
+                                   (when (and steps
+                                              (eq function inner-function))
+                                     (return-from walk
+                                       (values (cons step steps) function)))))))))))))))
+    (walk value nil)))
+
+;;; Infer the type of VAR from the direction in which it is stepped,
+;;; keeping the bound it moves away from and dropping the one it moves
+;;; towards. VALUES are the lvars the stepped values arrive on.
+(defun maybe-infer-iteration-var-type (var values initial-type)
+  (binding* ((values values :exit-if-null)
              (initial-type (weaken-numeric-union-type initial-type))
              ((direction set-types every-set-type-suitable-p)
               (when (numeric-type-p initial-type)
-                (%analyze-set-uses sets var initial-type))))
+                (%analyze-set-uses values var initial-type))))
     (if direction
         (labels ((leftmost (x y cmp cmp=)
                    (cond ((eq x nil) nil)
@@ -2084,34 +2586,125 @@
                  (values nil nil)))
             (modified-numeric-type initial-type :low low
                                                 :high high)))
-        (sets-numeric-contagion sets var initial-type))))
+        (sets-numeric-contagion values var initial-type))))
 
-(deftransform + ((x y) * * :result result)
+(defoptimizer (+ optimizer) ((x y) node)
   "check for iteration variable reoptimization"
-  (let ((dest (principal-lvar-end result))
-        (use (principal-lvar-use x)))
-    (when (and (ref-p use)
-               (set-p dest)
-               (eq (ref-leaf use)
-                   (set-var dest)))
-      (reoptimize-lvar (set-value dest))))
-  (give-up-ir1-transform))
+  (let ((dest (principal-lvar-end (node-lvar node))))
+    (when (set-p dest)
+      (flet ((same-var-p (lvar)
+               (let ((use (principal-lvar-use lvar)))
+                 (and (ref-p use)
+                      (eq (ref-leaf use)
+                          (set-var dest))))))
+        (when (or (same-var-p x)
+                  (same-var-p y))
+          (reoptimize-lvar (set-value dest)))))))
+
+(defoptimizer (- optimizer) ((x y) node)
+  "check for iteration variable reoptimization"
+  (let ((dest (principal-lvar-end (node-lvar node))))
+    (when (set-p dest)
+      (flet ((same-var-p (lvar)
+               (let ((use (principal-lvar-use lvar)))
+                 (and (ref-p use)
+                      (eq (ref-leaf use)
+                          (set-var dest))))))
+        (when (same-var-p x)
+          (reoptimize-lvar (set-value dest)))))))
+
+;;; Remove bounds
+(defun simplify-numeric-type (x)
+  (macrolet ((m (&rest types)
+               `(cond ,@(loop for type in types
+                              collect
+                              `((csubtypep x (specifier-type ',type))
+                                (specifier-type ',type)))
+                      (t x))))
+    (m single-float double-float integer float real)))
+
+;;; Try to invoke the type deriver of FUNCTION in (setf x (function x))
+(defun set-type-of-combination (var set initial-type)
+  (let ((combination (principal-lvar-ref-use (set-value set) t)))
+    (when (and (combination-p combination)
+               (eq (combination-kind combination) :known))
+      (converged-type-of-combination var combination initial-type))))
+
+;;; The type VAR converges to when its value is fed back through
+;;; COMBINATION, a known function of VAR, starting from INITIAL-TYPE.
+;;; Return NIL if doing this will not converge.
+;;;
+;;; Feeding a type derived from a variable back into that variable is
+;;; where iterating a union upward would need widening to prevent
+;;; ascending up the type lattice forever. To avoid that, we do only
+;;; one step, and take the result of deriving and unioning only if the
+;;; second derivation agrees with the first to get a fast
+;;; fixpiint. Numeric bounds are the usual reason for not converging,
+;;; so failing that it tries again with the bounds dropped.
+(defun converged-type-of-combination (var combination initial-type)
+  (let* ((info (combination-fun-info combination))
+         (deriver (and info
+                       (fun-info-derive-type info)))
+         (args (combination-args combination))
+         (var-args))
+    (when deriver
+      (map-combination-args-and-types
+       (lambda (arg type lvars &optional annotation)
+         (declare (ignore lvars annotation))
+         (when (eq (combination-arg-lambda-var arg) var)
+           (setf initial-type
+                 ;; Type derivers expect the right types
+                 (type-intersection initial-type type))
+           (push arg var-args)))
+       combination)
+      (when (and var-args
+                 (neq initial-type *empty-type*))
+        (labels ((derive (type)
+                   (single-value-type
+                    (or
+                     (combination-derive-type-for-arg-types combination
+                                                            (loop for arg in args
+                                                                  collect (if (memq arg var-args)
+                                                                              type
+                                                                              arg)))
+                     (return-from converged-type-of-combination))))
+                 (converges-p (initial-type)
+                   (let ((derived (derive initial-type)))
+                     (when derived
+                       ;; Does it converge to the same type again?
+                       (let* ((union (type-union derived initial-type))
+                              (again-derived (derive union)))
+                         (when (type= derived again-derived)
+                           union))))))
+          ;; Some functions preserve bounds, like LOGIOR
+          (or (converges-p initial-type)
+              ;; remove bounds or the types won't converge
+              (let ((simple (simplify-numeric-type initial-type)))
+                (unless (eq simple initial-type)
+                  (converges-p simple)))))))))
 
 ;;; Figure out the type of a LET variable that has sets. We compute
 ;;; the union of the INITIAL-TYPE and the types of all the set
 ;;; values and do a PROPAGATE-TO-REFS with this type.
 (defun propagate-from-sets (var initial-type)
-  (let ((types nil))
-    (dolist (set (lambda-var-sets var))
-      (let ((type (lvar-type (set-value set))))
-        (push type types)
-        (when (and (node-reoptimize set)
-                   (not (node-to-be-deleted-p set)))
-          (let ((old-type (node-derived-type set)))
-            (unless (values-subtypep old-type type)
-              (derive-node-type set (make-single-value-type type))))
-          (setf (node-reoptimize set) nil))))
-    (let ((res-type (or (maybe-infer-iteration-var-type var initial-type)
+  (let ((types nil)
+        (sets (lambda-var-sets var)))
+    (or (and sets
+             (not (cdr sets))
+             (let ((type (set-type-of-combination var (car sets) initial-type)))
+               (when type
+                 (push type types))))
+        (dolist (set sets)
+          (let ((type (lvar-type (set-value set))))
+            (push type types)
+            (when (and (node-reoptimize set)
+                       (not (node-to-be-deleted-p set)))
+              (let ((old-type (node-derived-type set)))
+                (unless (values-subtypep old-type type)
+                  (derive-node-type set (make-single-value-type type))))
+              (setf (node-reoptimize set) nil)))))
+    (let ((res-type (or (maybe-infer-iteration-var-type
+                         var (mapcar #'set-value sets) initial-type)
                         (apply #'type-union initial-type types))))
       (propagate-to-refs var res-type)))
   (values))
@@ -2124,10 +2717,15 @@
   (let ((var (set-var node)))
     (when (and (lambda-var-p var) (leaf-refs var))
       (let ((home (lambda-var-home var)))
-        (when (functional-kind-eq home let)
-          (let* ((initial-value (let-var-initial-value var))
-                 (initial-type (lvar-type initial-value)))
-            (setf (lvar-reoptimize initial-value) nil)
+        (let ((initial-type
+                (cond ((functional-kind-eq home let)
+                       (let ((initial-value (let-var-initial-value var)))
+                         (setf (lvar-reoptimize initial-value) nil)
+                         (lvar-type initial-value)))
+                      ((and (eq (leaf-type var) *universal-type*)
+                            (neq (leaf-defined-type var) *universal-type*))
+                       (leaf-defined-type var)))))
+          (when initial-type
             (propagate-from-sets var initial-type))))))
   (derive-node-type node (make-single-value-type
                           (lvar-type (set-value node))))
@@ -2149,9 +2747,12 @@
        (case (global-var-kind leaf)
          (:global-function
           (let ((name (leaf-source-name leaf)))
-            (or (eq (sb-xc:symbol-package (fun-name-block-name name))
-                    *cl-package*)
-                (info :function :info name)))))))))
+            (or (eq (sb-xc:symbol-package (fun-name-block-name name)) *cl-package*)
+                (info :function :info name)
+                (and (not (fun-lexically-notinline-p name (node-lexenv ref)))
+                     (or
+                      (info :function :source-transform name)
+                      (eq (info :function :inlinep name) 'inline)))))))))))
 
 ;;; If we have a non-set LET var with a single use, then (if possible)
 ;;; replace the variable reference's LVAR with the arg lvar.
@@ -2227,11 +2828,7 @@
            (eq (node-home-lambda ref)
                (lambda-home (lambda-var-home var))))
       (let ((ref-type (single-value-type (node-derived-type ref))))
-        (cond ((or (csubtypep (single-value-type (lvar-type arg)) ref-type)
-                   ;; Can't impart the same type to multiple uses, as
-                   ;; they are coming from different branches with
-                   ;; different derived values.
-                   (consp (lvar-uses lvar)))
+        (cond ((csubtypep (single-value-type (lvar-type arg)) ref-type)
                (substitute-lvar-uses lvar arg
                                      ;; Really it is (EQ (LVAR-USES LVAR) REF):
                                      t)
@@ -2240,10 +2837,9 @@
                (let* ((value (make-lvar))
                       (cast (insert-cast-before ref value ref-type
                                                 **zero-typecheck-policy**)))
-                 (setf (cast-%type-check cast) nil)
-                 (substitute-lvar-uses value arg
-                                       ;; FIXME
-                                       t)
+                 (setf (cast-%type-check cast) nil
+                       (cast-silent-conflict cast) t)
+                 (substitute-lvar-uses value arg t)
                  (%delete-lvar-use ref)
                  (add-lvar-use cast lvar)))))
       (delete-ref ref)
@@ -2317,9 +2913,16 @@
                                          ;; (NODE-DERIVED-TYPE USE) would
                                          ;; be better -- APD, 2003-05-15
                                          (leaf-type var)))
-                     (propagate-lvar-annotations-to-refs arg var)
+
                      (propagate-to-refs var type)
-                     (unless (preserve-single-use-debug-var-p call var)
+                     ;; Don't substitute lvars with type annotations,
+                     ;; which might cause type conflicts in new refs.
+                     ;; This might make some things opaque, but type-annotations
+                     ;; are used only in very specific cases, and preserving
+                     ;; control flow with casts or combinations will be just as opaque.
+                     (unless (or (preserve-single-use-debug-var-p call var)
+                                 (find-if #'lvar-type-annotation-p (lvar-annotations arg)))
+                       (propagate-lvar-annotations-to-refs arg var)
                        (update-lvar-dependencies leaf arg)
                        (propagate-ref-dx use arg var)
                        (let ((use-component (node-component use)))
@@ -2335,7 +2938,7 @@
              (not (preserve-single-use-debug-var-p call var))
              (substitute-single-use-lvar arg var)))
        (t
-         (propagate-to-refs var type))))
+        (propagate-to-refs var type))))
    call
    :reoptimize t)
 
@@ -2352,73 +2955,66 @@
 ;;; If the function has an XEP, then we don't do anything, since we
 ;;; won't discover anything.
 ;;;
-;;; If the function is an optional-entry-point, we will just make sure
-;;; &REST lists are known to be lists. Doing the regular rigamarole
-;;; can erroneously propagate too strict types into refs: see
-;;; BUG-655203-REGRESSION in tests/compiler.pure.lisp.
-;;;
+
 ;;; We can clear the LVAR-REOPTIMIZE flags for arguments in all calls
 ;;; corresponding to changed arguments in CALL, since the only use in
 ;;; IR1 optimization of the REOPTIMIZE flag for local call args is
 ;;; right here.
 (defun propagate-local-call-args (call fun)
   (declare (type combination call) (type clambda fun))
-  (unless (functional-entry-fun fun)
-    (if (and (lambda-optional-dispatch fun)
-             (not (functional-kind-eq (lambda-optional-dispatch fun) deleted)))
-        ;; We can still make sure &REST is known to be a list.
-        (loop for var in (lambda-vars fun)
-              do (let ((info (lambda-var-arg-info var)))
-                   (when (and info (eq :rest (arg-info-kind info)))
-                     (propagate-from-sets var (specifier-type 'list)))))
-        ;; The normal case.
-        (let* ((vars (lambda-vars fun))
-               (union (mapcar (lambda (arg var)
-                                (when (and arg
-                                           (lvar-reoptimize arg)
-                                           (null (basic-var-sets var)))
-                                  (lvar-type arg)))
-                              (basic-combination-args call)
-                              vars))
-               (this-ref (lvar-use (basic-combination-fun call))))
+  (unless (or (functional-entry-fun fun)
+              (let ((optional (lambda-optional-dispatch fun)))
+                (and optional
+                     (not (functional-kind-eq optional deleted))
+                     (let ((entry (functional-entry-fun optional)))
+                       ;; If no references can turn this into a local
+                       ;; call then optional dispacthes can propagate
+                       ;; their default args.
+                       (unless (or (not entry)
+                                   (and
+                                    (fun-type-p (leaf-defined-type optional))
+                                    (loop for ref in (leaf-refs entry)
+                                          always (combination-is (node-dest ref) '(sb-impl::%defun)))))
+                         ;; We can still make sure &REST is known to be a list.
+                         (loop for var in (lambda-vars fun)
+                               do (let ((info (lambda-var-arg-info var)))
+                                    (when (and info (eq :rest (arg-info-kind info)))
+                                      (propagate-from-sets var (specifier-type 'list)))))
+                         t)))))
+    (let* ((vars (lambda-vars fun))
+           (union (mapcar (lambda (arg)
+                            (when (and arg
+                                       (lvar-reoptimize arg))
+                              (list (lvar-type arg))))
+                          (basic-combination-args call)))
+           (this-ref (lvar-use (basic-combination-fun call))))
 
-          (dolist (arg (basic-combination-args call))
-            (when arg
-              (setf (lvar-reoptimize arg) nil)))
+      (dolist (arg (basic-combination-args call))
+        (when arg
+          (setf (lvar-reoptimize arg) nil)))
+      (dolist (ref (leaf-refs fun))
+        (let ((dest (node-dest ref)))
+          (unless (or (eq ref this-ref) (not dest))
+            (setq union
+                  (mapcar (lambda (this-arg old)
+                            (when old
+                              (setf (lvar-reoptimize this-arg) nil)
+                              (cons (lvar-type this-arg) old)))
+                          (basic-combination-args dest)
+                          union)))))
 
-          (dolist (ref (leaf-refs fun))
-            (let ((dest (node-dest ref)))
-              (unless (or (eq ref this-ref) (not dest))
-                (setq union
-                      (mapcar (lambda (this-arg old)
-                                (when old
-                                  (setf (lvar-reoptimize this-arg) nil)
-                                  (type-union (lvar-type this-arg) old)))
-                              (basic-combination-args dest)
-                              union)))))
-
-          (loop for var in vars
-                and type in union
-                when type do (propagate-to-refs var type))
-
-          ;; It's possible to discover new inline calls which may have
-          ;; incompatible argument types, so don't allow reuse of this
-          ;; functional during future inline expansion to prevent
-          ;; spurious type conflicts.
-          (let ((defined-fun (and (functional-inline-expanded fun)
-                                  (gethash (leaf-%source-name fun)
-                                           (free-funs *ir1-namespace*)))))
-            (when (defined-fun-p defined-fun)
-              (do ((args (basic-combination-args call) (cdr args))
-                   (vars vars (cdr vars)))
-                  ((null args))
-                (let ((arg (car args))
-                      (var (car vars)))
-                  (unless (and arg
-                               (eq (leaf-type var) *universal-type*))
-                    (setf (defined-fun-functional defined-fun) nil)
-                    (return)))))))))
-
+      (loop for var in vars
+            and type in union
+            when type do
+            (let ((type (sb-kernel::%type-union type)))
+              (cond ((basic-var-sets var)
+                     (setf (leaf-defined-type var) type))
+                    ;; If we are still optimistically solving for the
+                    ;; type of VAR, do not propagate the conservative
+                    ;; type to its refs yet.
+                    ((lambda-var-optimistic-type var))
+                    (t
+                     (propagate-to-refs var type)))))))
   (values))
 
 ;;;; multiple values optimization
@@ -2454,15 +3050,33 @@
                  (t
                   (propagate-let-args node lambda)))))
         (:full
-         (let* ((fun-changed (lvar-reoptimize fun)))
-           (loop for arg in (basic-combination-args node)
+         (let* ((fun-changed (lvar-reoptimize fun))
+                (name (lvar-fun-name fun))
+                (args (basic-combination-args node)))
+           (loop for arg in args
                  do
                  (setf (lvar-reoptimize arg) nil))
            (when fun-changed
              (setf (lvar-reoptimize fun) nil)
-             (let ((type (lvar-fun-type fun t t)))
-               (when (fun-type-p type)
-                 (derive-node-type node (fun-type-returns type))))
+             (let ((info (info :function :info name)))
+               (let ((type (lvar-fun-type fun t t)))
+                 (when (fun-type-p type)
+                   (derive-node-type node (fun-type-returns type))))
+               (when (and info
+                          (ir1-attributep (fun-info-attributes info) mv-deriver))
+                 (let* ((known-types
+                          (loop for arg in args
+                                append
+                                (multiple-value-bind (types count) (values-types (lvar-derived-type arg))
+                                  (cond ((eq count :unknown)
+                                         (loop-finish))
+                                        (t
+                                         types))))))
+                   (when known-types
+                     (setf (basic-combination-fun-info node) info)
+                     (let ((type (combination-derive-type-for-arg-types node known-types)))
+                       (when type
+                         (derive-node-type node type)))))))
              (maybe-terminate-block node nil)
              (let ((use (lvar-uses fun)))
                (when (and (ref-p use) (functional-p (ref-leaf use)))
@@ -2471,7 +3085,7 @@
                    (or (maybe-let-convert (ref-leaf use))
                        (maybe-convert-to-assignment (ref-leaf use)))))))
            (unless (or (eq (basic-combination-kind node) :local)
-                       (eq (lvar-fun-name fun) '%throw))
+                       (eq name '%throw))
              (ir1-optimize-mv-call node))))
         (:error))))
 
@@ -2479,9 +3093,228 @@
 
 (declaim (end-block))
 
-(defun count-values (call &optional min)
-  (loop for arg in (basic-combination-args call)
+;;;; types of local call arguments that flow in a cycle
+
+;;;; Ordinary forward type propagation in IR1 as in
+;;;; PROPAGATE-LOCAL-CALL-ARGS starts at T and iteratively unions and
+;;;; narrows across call sites. While these intermediate types are
+;;;; conservative and hence always sound, this presents a precision
+;;;; problem in the presence of cyclical dataflow. For example, in
+;;;; local functions whose parameters end up eventually feeding
+;;;; arguments of calls to themselves, the union of the argument types
+;;;; stays fixed at T nd nothing further can be derived. This is
+;;;; particularly harmful for loops expressed as recursive functions
+;;;; which frequently take this shape.
+;;;;
+;;;; To solve this impasse, we track optimistic types on parameter
+;;;; variables which start out as holding the empty type. Such types
+;;;; are pushed around the flow graphand and iterated upward to the
+;;;; least fixpoint and must not be propagated elsewhere or published
+;;;; until then, as these intermediate types underapproximate the
+;;;; real type and are not sound.
+
+;;; True if we can tell what FUN's parameters might be just by looking
+;;; at its local calls. We can't do anything when FUN has an XEP.
+(defun optimistic-type-propagatable-fun-p (fun)
+  (declare (type clambda fun))
+  (and (not (functional-entry-fun fun))
+       (not (lambda-optional-dispatch fun))
+       (let ((vars (lambda-vars fun))
+             (refs (leaf-refs fun)))
+         (and refs
+              ;; &OPTIONAL, &REST and &KEY parameters are not filled in
+              ;; from the argument list position by position.
+              (notany #'lambda-var-arg-info vars)
+              (dolist (ref refs t)
+                (let ((dest (node-dest ref)))
+                  (unless (and (combination-p dest)
+                               (eq (combination-kind dest) :local)
+                               (eq (basic-combination-fun dest) (node-lvar ref))
+                               (= (length (basic-combination-args dest))
+                                  (length vars)))
+                    (return nil))))))))
+
+;;; Return whether VAR is eligible for optimistic parameter type
+;;; inference. If it is, initialize the optimistic type of VAR to the
+;;; empty type if needed. Set variables are currently too hairy to
+;;; handle.
+(defun init-variable-optimistic-type (var)
+  (declare (type lambda-var var))
+  (or (lambda-var-optimistic-type var)
+      (let ((home (lambda-var-home var)))
+        (when (and home
+                   (not (basic-var-sets var))
+                   (not (lambda-var-deleted var))
+                   (optimistic-type-propagatable-fun-p home))
+          (setf (lambda-var-optimistic-type var) *empty-type*)
+          (setf (lambda-optimistic-pending home) t)
+          (dolist (ref (leaf-refs home))
+            (let ((dest (node-dest ref)))
+              (when (and dest (combination-p dest) (node-prev dest))
+                (reoptimize-node dest))))
+          t))))
+
+;;; The LAMBDA-VAR ARG references, looking through a cast.
+(defun combination-arg-lambda-var (arg)
+  (and arg
+       (or (lvar-lambda-var arg)
+           (let ((use (lvar-uses arg)))
+             (and (cast-p use)
+                  (lvar-lambda-var (cast-value use)))))))
+
+;;; Return the lambda variable referenced by USE if it is eligible for
+;;; optimistic type inference.
+(defun optimistic-var (use)
+  (and (ref-p use)
+       (let ((leaf (ref-leaf use)))
+         (and (lambda-var-p leaf)
+              (init-variable-optimistic-type leaf)
+              leaf))))
+
+;;; Return the optimistic type of the lvar ARG by taking into account
+;;; any variable references which may have optimistic types. Otherwise
+;;; fall back to any derived types.
+(defun optimistic-arg-types (arg)
+  (declare (type (or null lvar) arg))
+  (if (null arg)
+      (list *universal-type*)
+      (let* ((has-optimistic-p nil)
+             (types (mapcar (lambda (use)
+                              (let ((var (optimistic-var use)))
+                                (cond (var
+                                       (setf has-optimistic-p t)
+                                       (lambda-var-optimistic-type var))
+                                      (t
+                                       (single-value-type (node-derived-type use))))))
+                            (ensure-list (lvar-uses arg)))))
+        ;; Fall back to LVAR-TYPE if no tracked parameters were
+        ;; present, since it takes casts into account as well.
+        (if has-optimistic-p
+            types
+            (list (lvar-type arg))))))
+
+;;; Return true if ARG carries VAR forward from its own previous value
+;;; rather than delivering an unrelated one.
+(defun optimistic-step-p (arg var)
+  (let ((use (and arg (principal-lvar-ref-use arg t))))
+    (and (combination-p use)
+         (eq (combination-kind use) :known)
+         (let ((info (combination-fun-info use)))
+           (and info (fun-info-derive-type info)))
+         (or
+          (some (lambda (a) (eq (combination-arg-lambda-var a) var))
+                (combination-args use))
+          (and arg (iteration-step-values arg var)))
+         t)))
+
+;;; Return the optimistic type of VAR, given BASE, the union of what
+;;; its arguments contribute outright, and STEPS, the lvars of the
+;;; arguments that step it from its own previous value.
+(defun optimistic-assumed-type (var base steps)
+  (or (and steps
+           (neq base *empty-type*)
+           (or (maybe-infer-iteration-var-type var steps base)
+               (and (not (cdr steps))
+                    (converged-type-of-combination
+                     var (principal-lvar-ref-use (car steps) t) base))))
+      (let ((type base))
+        (dolist (step steps type)
+          (setf type (type-union type (lvar-type step)))))))
+
+;;; Note that anything affected by the optimistic type of VAR is
+;;; pending for reanalysis.
+(defun note-optimistic-change (var)
+  (dolist (ref (leaf-refs var))
+    (let* ((lvar (node-lvar ref))
+           (dest (and lvar (lvar-dest lvar))))
+      (when (and dest
+                 (combination-p dest)
+                 (eq (combination-kind dest) :local)
+                 (neq lvar (basic-combination-fun dest)))
+        (let ((callee (combination-lambda dest)))
+          (when callee
+            (setf (lambda-optimistic-pending callee) t)))
+        (reoptimize-lvar lvar)))))
+
+;;; Compute the union of the optimistic types of every variable of FUN
+;;; across all calls and update those types whenever there is a reason
+;;; to do so. If any types ended up growing, we note that things have
+;;; changed.
+(defun accumulate-optimistic-arg-types (call fun)
+  (declare (type basic-combination call) (type clambda fun))
+  (let* ((vars (lambda-vars fun))
+         (requested (shiftf (lambda-optimistic-pending fun) nil)))
+    (when (and (or requested
+                   (some (lambda (arg) (and arg (lvar-reoptimize arg)))
+                         (basic-combination-args call))
+                   (some (lambda (var) (null (lambda-var-optimistic-type var)))
+                         vars))
+               (optimistic-type-propagatable-fun-p fun))
+      (dolist (var vars)
+        (init-variable-optimistic-type var))
+      (let ((accum-types (make-array (length vars) :initial-element *empty-type*))
+            (steps (make-array (length vars) :initial-element nil)))
+        (declare (dynamic-extent accum-types steps))
+
+        (dolist (ref (leaf-refs fun))
+          (let ((dest (node-dest ref)))
+            (when dest
+              (loop for var in vars
+                    for arg in (basic-combination-args dest)
+                    for i from 0
+                    when (lambda-var-optimistic-type var)
+                      do (cond ((optimistic-step-p arg var)
+                                (push arg (aref steps i)))
+                               (t
+                                (dolist (type (optimistic-arg-types arg))
+                                  (setf (aref accum-types i)
+                                        (type-union (aref accum-types i) type)))))))))
+
+        (loop for var in vars
+              for i from 0
+              when (lambda-var-optimistic-type var)
+                do (let ((new (optimistic-assumed-type var (aref accum-types i)
+                                                       (aref steps i))))
+                     (unless (type= new (lambda-var-optimistic-type var))
+                       (setf (lambda-var-optimistic-type var) new)
+                       (note-optimistic-change var)))))))
+  (values))
+
+;;; Check whether any functions in COMPONENT are still waiting for the
+;;; optimistic types of any of their variables to reach fixpoint. If
+;;; the types have settled, then publish the types by propagating them
+;;; to their corresponding variable refs (which in turn may cause
+;;; reoptimization of the component).
+;;;
+;;; If the optimistic type of a variable is empty, its function must
+;;; be unreachable and will be cleaned up later.
+(defun publish-optimistic-types (component)
+  (declare (type component component))
+  (flet ((check (fun)
+           (when (lambda-optimistic-pending fun)
+             (return-from publish-optimistic-types nil)))
+         (propagate (fun)
+           (unless (functional-kind-eq fun deleted zombie)
+             (dolist (var (lambda-vars fun))
+               (let ((type (lambda-var-optimistic-type var)))
+                 (when (and type (neq type *empty-type*))
+                   ;; It shouldn't be possible for FUN to acquire an
+                   ;; XEP once we've decided its parameters are
+                   ;; eligible for optimistic type propagation.
+                   (aver (not (functional-entry-fun fun)))
+                   (propagate-to-refs var type)))))))
+    (dolist (fun (component-lambdas component))
+      (check fun)
+      (mapc #'check (lambda-lets fun)))
+    (dolist (fun (component-lambdas component))
+      (propagate fun)
+      (mapc #'propagate (lambda-lets fun))))
+  (values))
+
+(defun count-values (call &optional min butlast)
+  (loop for (arg . next) on (basic-combination-args call)
         for nvals = (nth-value 1 (values-types (lvar-derived-type arg)))
+        until (and butlast (not next))
         if (eq nvals :unknown)
         do (unless min
              (return))
@@ -2610,6 +3443,10 @@
                         (not (type-single-value-p (node-derived-type use)))))
                   ;; single-value returning forms
                   ((leaf-refs (car vars))) ;; the first value is used, nothing to do
+                  ((exit-p use)
+                   (let ((lvar (exit-value use)))
+                     (erase-node-type use (values-specifier-type '(values null &optional)))
+                     (substitute-lvar-uses (make-nil lvar) lvar nil)))
                   (t
                    ;; A single NIL will do
                    (let ((lvar (node-lvar use)))
@@ -2714,25 +3551,26 @@
                                        do (flush-dest arg))
                                  ;; Reference NIL for unsupplied arguments
                                  (when lvars
-                                   (let ((node-prev (node-prev use)))
-                                     (setf (node-prev use) nil)
-                                     (setf (ctran-next node-prev) nil)
-                                     (loop for lvar in lvars
-                                           for prev = node-prev then ctran
-                                           for ctran = (make-ctran)
-                                           do
-                                           (reference-constant prev ctran lvar nil)
-                                           finally
-                                           (link-node-to-previous-ctran use ctran)))))))
+                                   (with-ir1-environment-from-node use
+                                     (let ((node-prev (node-prev use)))
+                                       (setf (node-prev use) nil)
+                                       (setf (ctran-next node-prev) nil)
+                                       (loop for lvar in lvars
+                                             for prev = node-prev then ctran
+                                             for ctran = (make-ctran)
+                                             do
+                                             (reference-constant prev ctran lvar nil)
+                                             finally
+                                             (link-node-to-previous-ctran use ctran))))))))
                         (loop for use in uses
                               do
                               (cond ((and (combination-p use)
-                                        (eq (lvar-fun-name (combination-fun use))
-                                            'values))
-                                   (handle use (combination-args use)
-                                           (values-type-types (node-derived-type use)))
-                                   (flush-dest (combination-fun use))
-                                   (unlink-node use))
+                                          (eq (lvar-fun-name (combination-fun use))
+                                              'values))
+                                     (handle use (combination-args use)
+                                             (values-type-types (node-derived-type use)))
+                                     (flush-dest (combination-fun use))
+                                     (unlink-node use))
                                     (t
                                      (handle use args nil)))))))
                (propagate-to-args new-call fun)
@@ -2751,34 +3589,65 @@
 ;;; (allowing the LIST to be flushed.)
 (defoptimizer (values-list optimizer) ((list) node)
   (let ((use (lvar-uses list)))
-    (when (combination-p use)
-      (let ((name (lvar-fun-name (combination-fun use)))
-            (args (combination-args use)))
-        ;; Recognizing LIST* seems completely ad-hoc, however, once upon a time
-        ;; (LIST x) was translated to (CONS x NIL), so in order for this optimizer to
-        ;; pick off (VALUES-LIST (LIST x)), it had to instead look for (CONS x NIL).
-        ;; Realistically nobody should hand-write (VALUES-LIST ({CONS | LIST*} x NIL))
-        ;; so it seems very questionable in utility to preserve both spellings.
-        (when (or (eq name 'list)
-                  (and (eq name 'list*)
-                       (let ((cdr (car (last args))))
-                        (and (lvar-value-is cdr nil)
-                             (progn
-                               (flush-dest cdr)
-                               (setf args (butlast args))
-                               t)))))
+    (cond ((combination-p use)
+           (let ((name (lvar-fun-name (combination-fun use)))
+                 (args (combination-args use)))
+             ;; Recognizing LIST* seems completely ad-hoc, however, once upon a time
+             ;; (LIST x) was translated to (CONS x NIL), so in order for this optimizer to
+             ;; pick off (VALUES-LIST (LIST x)), it had to instead look for (CONS x NIL).
+             ;; Realistically nobody should hand-write (VALUES-LIST ({CONS | LIST*} x NIL))
+             ;; so it seems very questionable in utility to preserve both spellings.
+             (when (or (eq name 'list)
+                       (and (eq name 'list*)
+                            (let ((cdr (car (last args))))
+                              (and (lvar-value-is cdr nil)
+                                   (progn
+                                     (flush-dest cdr)
+                                     (setf args (butlast args))
+                                     t)))))
 
-          ;; FIXME: VALUES might not satisfy an assertion on NODE-LVAR.
-          (change-ref-leaf (lvar-uses (combination-fun node))
-                           (find-free-fun 'values "in a strange place"))
-          (setf (combination-kind node) :full)
-          (dolist (arg args)
-            (setf (lvar-dest arg) node))
-          (setf (combination-args use) nil)
-          (flush-dest list)
-          (flush-combination use)
-          (setf (combination-args node) args)
-          t)))))
+               ;; FIXME: VALUES might not satisfy an assertion on NODE-LVAR.
+               (change-ref-leaf (lvar-uses (combination-fun node))
+                                (find-free-fun 'values "VALUES-LIST"))
+               (setf (combination-kind node) :full)
+               (dolist (arg args)
+                 (setf (lvar-dest arg) node))
+               (setf (combination-args use) nil)
+               (flush-dest list)
+               (flush-combination use)
+               (setf (combination-args node) args)
+               t)))
+          ;; Transform (values-list (if x (list 1 2 3)))
+          ;; to
+          ;; (if x (values 1 2 3) (values))
+          ((flet ((use-good-p (use)
+                    (and
+                     (typecase use
+                       (combination
+                        (lvar-fun-is (combination-fun use) '(list)))
+                       (ref
+                        (and (ref-leaf use)
+                             (constant-p (ref-leaf use))
+                             (proper-list-p (constant-value (ref-leaf use))))))
+                     (almost-immediately-used-p list use
+                                                ;; Nothing should be pushed onto the stack in between
+                                                :no-multiple-value-lvars t))))
+             (and (listp use)
+                  (every #'use-good-p use)))
+           (flet ((transform (use)
+                    (cond ((ref-p use)
+                           (delete-ref use)
+                           (replace-node use `(values ,@(loop for v in (constant-value (ref-leaf use))
+                                                              collect (list 'quote v)))))
+                          (t
+                           (change-ref-leaf (lvar-uses (combination-fun use))
+                                            (find-free-fun 'values "VALUES-LIST"))
+                           (setf (combination-kind use) :full)
+                           (setf (node-derived-type use) *wild-type*)))))
+             (mapc #'transform use)
+             (substitute-lvar-uses (node-lvar node) list nil)
+             (unlink-node node)
+             t)))))
 
 (deftransform values-list ((list) * * :node node)
   (cond ((and (policy node (< safety 3))
@@ -2787,11 +3656,8 @@
         ((and (vop-existsp :named reverse-values-list)
               (lvar-matches (principal-lvar list) :fun-names '(reverse sb-impl::list-reverse))
               (almost-immediately-used-p list (lvar-use list) :flushable t))
-         (let ((cast (lvar-use list)))
-           (when (and (cast-p cast)
-                      (eq (cast-asserted-type cast) (specifier-type 'list)))
-             (delete-cast cast))
-          (splice-fun-args (principal-lvar list) :any 1))
+         (delete-lvar-cast-if (specifier-type 'list) list)
+         (splice-fun-args (principal-lvar list) :any 1)
          `(reverse-values-list list (length (the list list))))
         (t
          (give-up-ir1-transform))))
@@ -2823,11 +3689,12 @@
 
 ;;; TODO:
 ;;; - CAST chains;
-(defun delete-cast (cast)
+(defun delete-cast (cast &optional (derive-use-types t))
   (declare (type cast cast))
   (let ((value (cast-value cast))
         (lvar (cast-lvar cast)))
-    (unless (array-index-cast-p cast)
+    (when (and derive-use-types
+               (not (array-index-cast-p cast)))
       ;; Normally the types are the same, as the cast gets its derived
       ;; type from the lvar, but it may get a different type when an
       ;; inlined function with a derived type is let-converted.
@@ -2845,26 +3712,22 @@
   #+sb-xc-host context
   #-sb-xc-host (source-to-string context))
 
-(defun cast-mismatch-from-inlined-p (cast node)
-  (let* ((path (node-source-path node))
-         (transformed (memq 'transformed path))
-         (inlined))
-    (cond ((and transformed
-                (not (eq (memq 'transformed (node-source-path cast))
-                         transformed))))
-          ((setf inlined
-                 (memq 'inlined path))
-           (not (eq (memq 'inlined (node-source-path cast))
-                    inlined))))))
-
 ;;; Delete or move around casts when possible
 (defun maybe-delete-cast (cast)
   (let ((lvar (cast-lvar cast))
-        (value (cast-value cast)))
-    (cond ((delay-p cast) nil)
-          ((or (values-subtypep (lvar-derived-type value)
-                                (cast-asserted-type cast))
-               (and (fun-type-p (cast-asserted-type cast))
+        (value (cast-value cast))
+        (asserted (cast-asserted-type cast)))
+    (cond ((delay-p cast)
+           (unless (policy cast (>= insert-debug-catch 2)) ;; used to defeat TCO
+             (when (do-uses (use value t)
+                     (unless (and (immediately-used-p value use)
+                                  (not (and (combination-p use)
+                                            (unboxed-specialized-return-p (combination-fun-debug-name use)))))
+                       (return)))
+               (delete-cast cast)
+               t)))
+          ((or (values-subtypep (lvar-derived-type value) asserted)
+               (and (fun-type-p asserted)
                     (let ((uses (lvar-uses value)))
                       (when (ref-p uses)
                         (let ((fun (ref-leaf uses)))
@@ -2872,23 +3735,33 @@
                                      (functional-entry-fun fun))
                             ;; FIXME: is it important to compute this once?
                             (csubtypep (definition-type (functional-entry-fun fun))
-                                       (cast-asserted-type cast))))))))
+                                       asserted)))))))
            (delete-cast cast)
            t)
-          ((listp (lvar-uses value))
+          ((and (listp (lvar-uses value))
+                (not (eq (cast-type-to-check cast) *wild-type*)))
            ;; Turn (the vector (if x y #())) into
            ;; (if x (the vector y) #())
-           (let ((atype (cast-asserted-type cast))
-                 (ctran (node-next cast))
+           (let ((ctran (node-next cast))
                  (dest (and lvar
                             (lvar-dest lvar)))
-                 next-block)
+                 next-block
+                 good-types-not-immediately-used
+                 bad-use
+                 multiple-bad-uses)
              (collect ((merges))
                (do-uses (use value)
                  (let ((type (node-derived-type use)))
-                   (when (and (neq type *empty-type*)
-                              (values-subtypep (node-derived-type use) atype)
-                              (immediately-used-p value use))
+                   (when (and (or (and (neq type *empty-type*)
+                                       (values-subtypep type asserted))
+                                  (progn (if bad-use
+                                             (setf multiple-bad-uses t)
+                                             (setf bad-use use))
+                                         nil))
+                              (or (immediately-used-p value use)
+                                  (progn (when (almost-immediately-used-p value use :flushable t)
+                                           (setf good-types-not-immediately-used t))
+                                         nil)))
                      (unless next-block
                        (when ctran (ensure-block-start ctran))
                        (setq next-block (first (block-succ (node-block cast))))
@@ -2901,16 +3774,36 @@
                      (link-blocks (node-block use) next-block)
                      ;; At least one use is good, downgrade any possible
                      ;; type conflicts to style warnings.
-                     (setf (cast-silent-conflict cast)
-                           (if (cast-mismatch-from-inlined-p cast use)
-                               t
-                               :style-warning))
+                     (setf (cast-silent-conflict cast) :style-warning)
                      (when (and (return-p dest)
                                 (basic-combination-p use)
                                 (eq (basic-combination-kind use) :local))
                        (merges use)))))
                (dolist (use (merges))
-                 (merge-tail-sets use))))))))
+                 (merge-tail-sets use)))
+             ;; Can't move a use with a fitting type directly after
+             ;; the cast if there are intermediate nodes between the
+             ;; use and the cast. But if only one use has a bad type the
+             ;; cast can be moved to that use.
+             (when (and good-types-not-immediately-used
+                        (not multiple-bad-uses))
+               (let* ((new-type (values-type-intersection (if (exit-p bad-use)
+                                                              (lvar-derived-type (exit-value bad-use))
+                                                              (lvar-derived-type value)) asserted))
+                      (new-cast (cond ((exit-p bad-use)
+                                       (setf (node-derived-type bad-use) new-type)
+                                       (assert-lvar-type (exit-value bad-use) asserted (lexenv-policy (node-lexenv cast))
+                                                         (cast-context cast)
+                                                         t))
+                                      (t
+                                       (assert-node-type bad-use asserted (lexenv-policy (node-lexenv cast))
+                                                         (cast-context cast)
+                                                         t)))))
+                 (setf (cast-silent-conflict new-cast) :style-warning
+                       (node-source-path new-cast) (node-source-path cast)
+                       (node-derived-type new-cast) new-type))
+               (delete-filter cast lvar value)
+               t))))))
 
 (defun ir1-optimize-cast (cast)
   (declare (type cast cast))
@@ -2932,7 +3825,28 @@
                     (context (cast-context cast))
                     (context (if (local-call-context-p context)
                                  (local-call-context-var context)
-                                 context)))
+                                 context))
+                    (lvar (node-lvar cast))
+                    (bad-type value-type)
+                    bad-uses)
+               ;; Is the mismatch coming from some inlined function which has good uses?
+               (when (and lvar
+                          (eq (cast-silent-conflict cast) :style-warning)
+                          (block common
+                            (do-uses (bad-use value)
+                              (unless (cast-ignore-nil-use bad-use atype)
+                                (do-uses (good-use lvar)
+                                  (unless (eq good-use cast)
+                                    (let ((common (common-inline-point bad-use good-use)))
+                                      (unless (and common
+                                                   (cast-mismatch-from-inlined-p cast common))
+                                        (push bad-use bad-uses)))))))
+                            t))
+                 (cond (bad-uses
+                        (setf detail (lvar-uses-all-sources bad-uses)
+                              bad-type (reduce #'values-type-union bad-uses :key #'node-derived-type)))
+                       (t
+                        (setf (cast-silent-conflict cast) t))))
                (when (or (not (cast-silent-conflict cast))
                          (and (eq (cast-silent-conflict cast) :style-warning)
                               (not (cast-single-value-p cast))
@@ -2942,9 +3856,13 @@
                   (if (cast-single-value-p cast)
                       (lambda (dummy) `(list ,dummy))
                       (lambda (dummy) `(multiple-value-call #'list ,dummy)))))
+
+               (when (typep context '(cons (eql :restart)))
+                 ;; FIXME: Can't restart because the error calls do not return.
+                 (pop context))
+
                (filter-lvar
                 (cast-value cast)
-                ;; FIXME: Derived type.
                 (if (cast-silent-conflict cast)
                     (lambda (dummy)
                       (let ((dummy-sym (gensym)))
@@ -2952,7 +3870,7 @@
                            ,@(and (eq (cast-silent-conflict cast) :style-warning)
                                   `((%compile-time-type-style-warn ,dummy-sym
                                                                    ',(type-specifier atype)
-                                                                   ',(type-specifier value-type)
+                                                                   ',(type-specifier bad-type)
                                                                    ',detail
                                                                    ',(compile-time-type-error-context source-form)
                                                                    ',context)))

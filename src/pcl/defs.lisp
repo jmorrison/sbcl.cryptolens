@@ -38,19 +38,6 @@
            has already been partially loaded. This may not work, you may~%~
            need to get a fresh lisp (reboot) and then load PCL."))
 
-(declaim (inline gdefinition))
-(defun gdefinition (spec)
-  ;; This is null layer right now, but once FDEFINITION stops bypasssing
-  ;; fwrappers/encapsulations we can do that here.
-  (fdefinition spec))
-
-(defun (setf gdefinition) (new-value spec)
-  ;; This is almost a null layer right now, but once (SETF
-  ;; FDEFINITION) stops bypasssing fwrappers/encapsulations we can do
-  ;; that here.
-  (sb-c::note-name-defined spec :function) ; FIXME: do we need this? Why?
-  (setf (fdefinition spec) new-value))
-
 ;;;; type specifier hackery
 
 ;;; internal to this file
@@ -135,7 +122,7 @@
 ;;;
 ;;; FIXME: SB-KERNEL has fast-and-not-quite-precise type code for use
 ;;; in the compiler. Could we share some of it here?
-(defvar *in-*subtypep* nil)
+(sb-impl:define-thread-local *in-*subtypep* nil)
 
 (defun *subtypep (type1 type2)
   (if (equal type1 type2)
@@ -161,8 +148,7 @@
 (defun make-class-symbol (class-name)
   (pcl-symbolicate "*THE-CLASS-" class-name "*"))
 
-(defvar *standard-method-combination*)
-(defvar *or-method-combination*)
+(declaim (global *standard-method-combination* *or-method-combination*))
 
 (defun plist-value (object name)
   (getf (object-plist object) name))
@@ -577,7 +563,7 @@
 ;; nothing needs it, even if OBJECT persists. You might think that calling
 ;; gethash on a live key should get the identical specializer, but since
 ;; nothing referenced the old specializer, consing a new one is fine.
-(defglobal *eql-specializer-table*
+(define-load-time-global *eql-specializer-table*
   (sb-impl::make-system-hash-table :test 'eql :weakness :value :synchronized nil))
 
 (defun intern-eql-specializer (object)

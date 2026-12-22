@@ -68,7 +68,9 @@
    #:md5sum-sequence #:md5sum-string #:md5sum-stream #:md5sum-file))
 
 (in-package sb-md5)
-(eval-when (:compile-toplevel :load-toplevel :execute)
+
+#+sbcl
+(eval-when (:compile-toplevel :execute)
   (sb-ext:restrict-compiler-policy 'space 1) ; lp#1988683
   (setf (sb-int:system-package-p *package*) t))
 
@@ -213,31 +215,24 @@ where a is the intended low-order byte and d the high-order byte."
 
 (declaim (inline rol32)
          (ftype (function (ub32 (unsigned-byte 5)) ub32) rol32))
+(eval-when (:compile-toplevel :execute) ; no runtime dependence on rotate-byte
 (defun rol32 (a s)
   (declare (type ub32 a) (type (unsigned-byte 5) s)
            (optimize (speed 3) (safety 0) (space 0) (debug 0) #+lw-int32 (float 0)))
-  #+cmu
-  (kernel:32bit-logical-or #+little-endian (kernel:shift-towards-end a s)
-                           #+big-endian (kernel:shift-towards-start a s)
-                           (ash a (- s 32)))
-  #+sbcl
-  (sb-rotate-byte:rotate-byte s (byte 32 0) a)
-  #+lw-int32
-  (sys:int32-logior (lw-int32-no-overflow (sys:int32<< a s))
-                    (int32>>logical a (- 32 s)))
-  #-(or :cmu :sbcl :lw-int32)
-  (logior (ldb (byte 32 0) (ash a s)) (ash a (- s 32))))
+  (sb-rotate-byte:rotate-byte s (byte 32 0) a)))
 
 ;;; Section 3.4:  Table T
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
-  (defparameter *t* (make-array 64 :element-type 'ub32
+  (sb-int:defconstant-eqx +t+
+      (make-array 64 :element-type 'ub32
                                 :initial-contents
                                 (loop for i from 1 to 64
                                       collect
                                       (truncate
                                        (* 4294967296
-                                          (abs (sin (float i 0.0d0)))))))))
+                                          (abs (sin (float i 0.0d0)))))))
+    #'equalp))
 
 ;;; Section 3.4:  Helper Macro for single round definitions
 
@@ -247,7 +242,7 @@ where a is the intended low-order byte and d the high-order byte."
         collect
         `(setq ,a (mod32+ ,b (rol32 (mod32+ (mod32+ ,a (,op ,b ,c ,d))
                                             (mod32+ (ub32-aref ,block ,k)
-                                                    ,(aref *t* (1- i))))
+                                                    ,(aref +t+ (1- i))))
                                     ,s)))
         into result
         finally
@@ -319,8 +314,8 @@ registers A, B, C and D."
 
 (defun update-md5-block (regs block)
   "This is the core part of the MD5 algorithm.  It takes a complete 16
-word block of input, and updates the working state in A, B, C, and D
-accordingly."
+word block of input, and updates the working state in registers A,
+B, C, and D accordingly."
   (declare (type md5-regs regs)
            (type md5-block block)
            (optimize (speed 3) (safety 0) (space 0) (debug 0) #+lw-int32 (float 0)))
@@ -363,7 +358,7 @@ accordingly."
 (declaim (inline fill-block fill-block-ub8 fill-block-char))
 (defun fill-block-ub8 (block buffer offset)
   "Convert a complete 64 (unsigned-byte 8) input vector segment
-starting from `offset' into the given 16 word MD5 block."
+starting from OFFSET into the given 16 word MD5 block."
   (declare (type (integer 0 #.(- most-positive-fixnum 64)) offset)
            (type md5-block block)
            (type (simple-array (unsigned-byte 8) (*)) buffer)
@@ -389,7 +384,7 @@ starting from `offset' into the given 16 word MD5 block."
 
 (defun fill-block-char (block buffer offset)
   "DEPRECATED: Convert a complete 64 character input string segment
-starting from `offset' into the given 16 word MD5 block."
+starting from OFFSET into the given 16 word MD5 block."
   (declare (type (integer 0 #.(- most-positive-fixnum 64)) offset)
            (type md5-block block)
            (type simple-string buffer)
@@ -417,9 +412,9 @@ starting from `offset' into the given 16 word MD5 block."
 (defun fill-block (block buffer offset)
   "Convert a complete 64 byte input vector segment into the given 16
 word MD5 block.  This currently works on (unsigned-byte 8) and
-character simple-arrays, via the functions `fill-block-ub8' and
-`fill-block-char' respectively.  Note that it will not work correctly
-on character simple-arrays if `char-code-limit' is greater than 256."
+character simple-arrays, via the functions FILL-BLOCK-UB8 and
+FILL-BLOCK-CHAR respectively.  Note that it will not work correctly
+on character simple-arrays if CHAR-CODE-LIMIT is greater than 256."
   (declare (type (integer 0 #.(- most-positive-fixnum 64)) offset)
            (type md5-block block)
            (type (simple-array * (*)) buffer)
@@ -436,7 +431,7 @@ on character simple-arrays if `char-code-limit' is greater than 256."
 (declaim (inline md5regs-digest))
 (defun md5regs-digest (regs)
   "Create the final 16 byte message-digest from the MD5 working state
-in `regs'.  Returns a (simple-array (unsigned-byte 8) (16))."
+in REGS.  Returns a (simple-array (unsigned-byte 8) (16))."
   (declare (optimize (speed 3) (safety 0) (space 0) (debug 0)
                      #+lw-int32 (float 0) #+lw-int32 (hcl:fixnum-safety 0))
            (type md5-regs regs))
@@ -479,12 +474,12 @@ in `regs'.  Returns a (simple-array (unsigned-byte 8) (16))."
 
 (declaim (inline copy-to-buffer))
 (defun copy-to-buffer (from from-offset count buffer buffer-offset)
-  "Copy a partial segment from input vector `from' starting at
-`from-offset' and copying `count' elements into the 64 byte buffer
-starting at `buffer-offset'."
+  "Copy a partial segment from input vector FROM starting at
+FROM-OFFSET and copying COUNT elements into the 64 byte buffer
+starting at BUFFER-OFFSET."
   (declare (optimize (speed 3) (safety 0) (space 0) (debug 0)
                      #+lw-int32 (float 0) #+lw-int32 (hcl:fixnum-safety 0))
-           (type (unsigned-byte 29) from-offset)
+           (type sb-int:index from-offset)
            (type (integer 0 63) count buffer-offset)
            (type (simple-array * (*)) from)
            (type (simple-array (unsigned-byte 8) (64)) buffer))
@@ -515,12 +510,12 @@ starting at `buffer-offset'."
                        from-index))))))
 
 (defun update-md5-state (state sequence &key (start 0) (end (length sequence)))
-  "Update the given md5-state from `sequence', which is either a
+  "Update the given md5-state from SEQUENCE, which is either a
 simple-string or a simple-array with element-type (unsigned-byte 8),
-bounded by `start' and `end', which must be numeric bounding-indices.
+bounded by START and END, which must be numeric bounding-indices.
 Note that usage on simple-strings is DEPRECATED, since this will not
-work correctly if `char-code-limit' is more than 256.  String input
-should be converted to (unsigned-byte 8) simple-arrays with
+work correctly if CHAR-CODE-LIMIT is more than 256.  String input
+should be converted to (UNSIGNED-BYTE 8) simple-arrays with
 external-format conversion routines beforehand."
   (declare (type md5-state state)
            (type (simple-array * (*)) sequence)
@@ -561,7 +556,7 @@ external-format conversion routines beforehand."
         ((simple-array (unsigned-byte 8) (*))
            (locally
                (declare (type (simple-array (unsigned-byte 8) (*)) sequence))
-             (loop for offset of-type (unsigned-byte 29) from start below end by 64
+             (loop for offset of-type sb-int:index from start below end by 64
                    until (< (- end offset) 64)
                    do
                 (fill-block-ub8 block sequence offset)
@@ -574,7 +569,7 @@ external-format conversion routines beforehand."
         (simple-string
            (locally
                (declare (type simple-string sequence))
-             (loop for offset of-type (unsigned-byte 29) from start below end by 64
+             (loop for offset of-type sb-int:index from start below end by 64
                    until (< (- end offset) 64)
                    do
                 (fill-block-char block sequence offset)
@@ -596,8 +591,8 @@ by processing any remaining input in its buffer, with suitable padding
 and appended bit-length, as specified by the MD5 standard.
 
 The resulting MD5 message-digest is returned as an array of sixteen
-(unsigned-byte 8) values.  Calling `update-md5-state' after a call to
-`finalize-md5-state' results in unspecified behaviour."
+(unsigned-byte 8) values.  Calling UPDATE-MD5-STATE after a call to
+FINALIZE-MD5-STATE results in unspecified behaviour."
   (declare (type md5-state state)
            (optimize (speed 3) (safety 1) (space 0) (debug 1) #+lw-int32 (float 0)))
   (locally
@@ -638,8 +633,8 @@ The resulting MD5 message-digest is returned as an array of sixteen
 ;;; High-Level Drivers
 
 (defun md5sum-sequence (sequence &key (start 0) end)
-  "Calculate the MD5 message-digest of data in `sequence', which should
-be a 1d simple-array with element type (unsigned-byte 8).  On CMU CL
+  "Calculate the MD5 message-digest of data in SEQUENCE, which should
+be a 1d SIMPLE-ARRAY with element type (UNSIGNED-BYTE 8). On CMU CL
 and SBCL non-simple and non-1d arrays with this element-type are also
 supported."
   (declare (optimize (speed 3) (safety 3) (space 0) (debug 1))
@@ -671,8 +666,8 @@ supported."
 
 (defun md5sum-string (string &key (external-format :default) (start 0) end)
   "Calculate the MD5 message-digest of the binary representation of
-`string' (as octets) in the external format specified by
-`external-format'. The boundaries `start' and `end' refer to character
+STRING (as octets) in the external format specified by
+EXTERNAL-FORMAT. The boundaries START and END refer to character
 positions in the string, not to octets in the resulting binary
 representation.  The permissible external format specifiers are
 determined by the underlying implementation."
@@ -721,16 +716,16 @@ determined by the underlying implementation."
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defconstant +buffer-size+ (* 128 1024)
-    "Size of internal buffer to use for `md5sum-stream' and `md5sum-file'
+    "Size of internal buffer to use for MD5SUM-STREAM and MD5SUM-FILE
 operations.  This should be a multiple of 64, the MD5 block size."))
 
 (deftype buffer-index () `(integer 0 ,+buffer-size+))
 
 (defun md5sum-stream (stream)
-  "Calculate an MD5 message-digest of the contents of `stream'.  Its
-element-type has to be (unsigned-byte 8). Use on character streams is
+  "Calculate an MD5 message-digest of the contents of STREAM.  Its
+element-type has to be (UNSIGNED-BYTE 8). Use on character streams is
 DEPRECATED, as this will not work correctly on implementations with
-`char-code-limit' > 256 and ignores character coding issues."
+CHAR-CODE-LIMIT > 256 and ignores character coding issues."
   (declare (optimize (speed 3) (safety 3) (space 0) (debug 1)))
   (locally
       (declare (optimize (safety 1) (debug 0)))
@@ -760,7 +755,7 @@ DEPRECATED, as this will not work correctly on implementations with
                 (stream-element-type stream) stream))))))
 
 (defun md5sum-file (pathname)
-  "Calculate the MD5 message-digest of the file specified by `pathname'."
+  "Calculate the MD5 message-digest of the file specified by PATHNAME."
   (declare (optimize (speed 3) (safety 3) (space 0) (debug 1)))
   (with-open-file (stream pathname :element-type '(unsigned-byte 8))
     (md5sum-stream stream)))
@@ -971,6 +966,10 @@ according to my additional test suite")
 #+sbcl
 (eval-when (:compile-toplevel :execute)
   (setq *features* *old-features*))
+
+#+sbcl
+(eval-when (:compile-toplevel :execute)
+  (sb-ext:restrict-compiler-policy 'space 0))
 
 #+(and :lispworks (or (not :lispworks4) :lispworks4.4))
 (eval-when (:compile-toplevel :execute)

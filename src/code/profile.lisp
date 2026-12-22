@@ -7,11 +7,12 @@
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
 ;;;; files for more information.
 
-;;;; Due to a feature of genesis, symbols created as external in package-data-list
-;;;; that are not referenced when cross-compiling do not make it into the core.
-;;;; The benefit is that we automatically weed out junk. The drawback is that
-;;;; symbols which want to be external might have to be exported "again".
-;;;; On the whole, the benefit outweights the drawback, imho.
+;;;; Due to a feature of genesis, symbols created as external in
+;;;; exports.lisp that are not referenced when cross-compiling do not
+;;;; make it into the core. The benefit is that we automatically weed
+;;;; out junk. The drawback is that symbols which want to be external
+;;;; might have to be exported "again".  On the whole, the benefit
+;;;; outweights the drawback, imho.
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (export 'sb-kernel::profile-deinit "SB-KERNEL"))
 
@@ -79,7 +80,7 @@
 ;;; We associate a PROFILE-INFO structure with each profiled function
 ;;; name. This holds the functions that we call to manipulate the
 ;;; closure which implements the encapsulation.
-(defvar *profiled-fun-name->info*
+(define-load-time-global *profiled-fun-name->info*
   (make-hash-table
    ;; EQL testing isn't good enough for generalized function names
    ;; like (SETF FOO).
@@ -87,8 +88,6 @@
    :synchronized t))
 (defstruct (profile-info (:copier nil))
   (name              (missing-arg) :read-only t)
-  (encapsulated-fun  (missing-arg) :type function :read-only t)
-  (encapsulation-fun (missing-arg) :type function :read-only t)
   (read-stats-fun    (missing-arg) :type function :read-only t)
   (clear-stats-fun   (missing-arg) :type function :read-only t))
 (declaim (freeze-type profile-info))
@@ -134,7 +133,7 @@
   ;; profiled call adds to the total runtime for the program
   (total (missing-arg) :type single-float :read-only t))
 (declaim (freeze-type overhead))
-(defvar *overhead*)
+(declaim (global *overhead*))
 (declaim (type overhead *overhead*))
 (makunbound '*overhead*) ; in case we reload this file when tweaking
 
@@ -143,8 +142,8 @@
 ;;; Return a collection of closures over the same lexical context,
 ;;;   (VALUES ENCAPSULATION-FUN READ-STATS-FUN CLEAR-STATS-FUN).
 ;;;
-;;; ENCAPSULATION-FUN is a plug-in replacement for ENCAPSULATED-FUN,
-;;; which updates statistics whenever it's called.
+;;; ENCAPSULATION-FUN is function similar to APPLY, but it also
+;;; updates statistics whenever it's called.
 ;;;
 ;;; READ-STATS-FUN returns the statistics:
 ;;;   (VALUES COUNT TIME CONSING PROFILE).
@@ -249,33 +248,30 @@
        (legal-fun-name-or-type-error name)
        ;; Then we map onto it.
        (funcall function name))
-      (string (let ((package (find-undeleted-package-or-lose name)))
-                (do-symbols (symbol package)
-                  (when (eq (symbol-package symbol) package)
-                    (when (and (fboundp symbol)
-                               (not (macro-function symbol))
-                               (not (special-operator-p symbol)))
-                      (funcall function symbol))
-                    (let ((setf-name `(setf ,symbol)))
-                      (when (fboundp setf-name)
-                        (funcall function setf-name)))))))))
+      (string
+       (with-package-iterator (iter name :internal :external)
+         (loop (multiple-value-bind (flag symbol) (iter)
+                 (unless flag (return))
+                 (let ((fboundp (fboundp symbol)))
+                   (when (and fboundp (not (sb-impl::macro/special-guard-fun-p fboundp)))
+                     (funcall function symbol)))
+                 (let ((setf-name `(setf ,symbol)))
+                   (when (fboundp setf-name)
+                     (funcall function setf-name)))))))))
   (values))
 
 ;;; Profile the named function, which should exist and not be profiled
 ;;; already.
 (defun profile-1-unprofiled-fun (name)
-  (let ((encapsulated-fun (fdefinition name)))
-    (multiple-value-bind (encapsulation-fun read-stats-fun clear-stats-fun)
-        (profile-encapsulation-lambdas)
-      (without-package-locks
-        (encapsulate name 'profile encapsulation-fun))
-      (setf (gethash name *profiled-fun-name->info*)
-            (make-profile-info :name name
-                               :encapsulated-fun encapsulated-fun
-                               :encapsulation-fun encapsulation-fun
-                               :read-stats-fun read-stats-fun
-                               :clear-stats-fun clear-stats-fun))
-      (values))))
+  (multiple-value-bind (encapsulation-fun read-stats-fun clear-stats-fun)
+      (profile-encapsulation-lambdas)
+    (without-package-locks
+      (encapsulate name 'profile encapsulation-fun))
+    (setf (gethash name *profiled-fun-name->info*)
+          (make-profile-info :name name
+                             :read-stats-fun read-stats-fun
+                             :clear-stats-fun clear-stats-fun))
+    (values)))
 
 ;;; Profile the named function. If already profiled, unprofile first.
 (defun profile-1-fun (name)
@@ -300,9 +296,7 @@
   (values))
 
 (defmacro profile (&rest names)
-  "PROFILE Name*
-
-   If no names are supplied, return the list of profiled functions.
+  "If no names are supplied, return the list of profiled functions.
 
    If names are supplied, wrap profiling code around the named functions.
    As in TRACE, the names are not evaluated. A symbol names a function.

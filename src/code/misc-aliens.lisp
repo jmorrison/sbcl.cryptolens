@@ -21,7 +21,7 @@
 
 #+permgen
 (progn
-(define-alien-variable ("PERMGEN_SPACE_START" sb-vm:permgen-space-start) sb-kernel::os-vm-size-t)
+(define-alien-variable ("permgen_bounds" sb-vm:permgen-space-start) sb-kernel::os-vm-size-t)
 (define-alien-variable ("permgen_space_free_pointer" sb-vm:*permgen-space-free-pointer*)
     system-area-pointer))
 
@@ -36,9 +36,8 @@
 (declaim (inline dynamic-space-free-pointer))
 (defun dynamic-space-free-pointer ()
   (sap+ (int-sap sb-vm:dynamic-space-start)
-        ;; not sure why next_free_page is 'sword_t' instead of 'uword_t' !
         (truly-the (signed-byte 64)
-                   (* (extern-alien "next_free_page" signed) sb-vm:gencgc-page-bytes))))
+                   (* (extern-alien "next_free_page" sb-kernel::page-index-t) sb-vm:gencgc-page-bytes))))
 
 (declaim (inline read-only-space-obj-p dynamic-space-obj-p))
 (defun read-only-space-obj-p (x)
@@ -55,11 +54,22 @@
     (let ((addr (get-lisp-obj-address x)))
       (< sb-vm:dynamic-space-start addr (sap-int (dynamic-space-free-pointer))))))
 
-(define-alien-variable ("TEXT_SPACE_START" sb-vm:text-space-start) unsigned-long)
+#+system-tlabs
+(progn
+(declaim (inline sb-vm::force-to-heap-p))
+(defun sb-vm::force-to-heap-p (x)
+  (and (not (zerop (sap-int (sb-vm::current-thread-offset-sap sb-vm::thread-arena-slot))))
+       (or (dynamic-space-obj-p x)
+           ;; Saving a core may relocate any unboxed vector or 0-length simple-vector from
+           ;; dynamic into readonly space, therefore those must be thought of as equivalent
+           ;; in terms of their governance of a pending allocation going to the heap.
+           (read-only-space-obj-p x)))))
 
-#+immobile-space
-(define-symbol-macro sb-vm:alien-linkage-table-space-start
-    (extern-alien "ALIEN_LINKAGE_TABLE_SPACE_START" unsigned))
+(define-alien-variable ("TEXT_SPACE_START" sb-vm:text-space-start) sb-kernel::os-vm-size-t)
+
+#+(or x86-64 immobile-space)
+(define-symbol-macro sb-vm:alien-linkage-space-start
+    (extern-alien "ALIEN_LINKAGE_SPACE_START" unsigned))
 
 #+darwin-jit
 (define-alien-variable ("static_code_space_free_pointer" sb-vm:*static-code-space-free-pointer*)
@@ -67,8 +77,8 @@
 
 (declaim (inline memmove))
 (define-alien-routine ("memmove" memmove) void ; BUG: technically returns void*
-  (dest (* char))
-  (src (* char))
+  (dest system-area-pointer)
+  (src system-area-pointer)
   (n sb-unix::size-t))
 
 (defun copy-ub8-to-system-area (src src-offset dst dst-offset length)
@@ -85,13 +95,20 @@
   (memmove (sap+ dst dst-offset) (sap+ src src-offset) length)
   (values))
 
+(declaim (maybe-inline get-errno))
 (define-alien-routine ("os_get_errno" get-errno) int)
 (setf (documentation 'get-errno 'function)
-      "Return the value of the C library pseudo-variable named \"errno\".")
+      "Return the value of the \\C library pseudo-variable named `errno`.
+
+Since in modern \\C libraries, `errno` is typically no longer a
+variable, but some bizarre artificial construct which behaves
+superficially like a variable within a given thread, it can no longer
+reliably be accessed through the ordinary DEFINE-ALIEN-VARIABLE
+mechanism.")
 
 (define-alien-routine ("os_set_errno" set-errno) void (new-errno int))
 (setf (documentation 'set-errno 'function)
-      "Set the C library pseudo-variable named \"errno\", for obscure syscalls.")
+      "Set the C library pseudo-variable named `\\errno` for obscure syscalls.")
 
 ;;; Decode errno into a string.
 #-win32

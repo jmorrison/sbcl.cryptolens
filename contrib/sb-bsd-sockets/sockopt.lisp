@@ -52,7 +52,10 @@ Code for options that not every system has should be conditionalised:
     `(progn
        (export ',lisp-name)
        (defun ,lisp-name (socket)
-         ,@(when documentation (list (concatenate 'string documentation " " info)))
+         ,@(when documentation
+             (list (if (plusp (length info))
+                       (format nil "~A ~A" documentation info)
+                       documentation)))
          ,@(if supportedp
                `((sb-alien:with-alien ((size sb-alien:int)
                                        (buffer ,buffer-type))
@@ -99,8 +102,9 @@ Code for options that not every system has should be conditionalised:
   sockopt-receive-low-water sockint::sol-socket sockint::so-rcvlowat)
 (define-socket-option-int
   sockopt-send-low-water sockint::sol-socket sockint::so-sndlowat)
-(define-socket-option-int
-  sockopt-type sockint::sol-socket sockint::so-type)
+(define-socket-option-int sockopt-type sockint::sol-socket sockint::so-type)
+(define-socket-option-int sockopt-error sockint::sol-socket sockint::so-error)
+
 (define-socket-option-int
   sockopt-send-buffer sockint::sol-socket sockint::so-sndbuf)
 (define-socket-option-int
@@ -110,13 +114,16 @@ Code for options that not every system has should be conditionalised:
   "Available only on Linux.")
 
 (define-socket-option-int
-  sockopt-tcp-keepcnt :tcp sockint::tcp-keepcnt :linux
-  "Available only on Linux.")
+  sockopt-tcp-keepcnt :tcp sockint::tcp-keepcnt (or :linux (and :bsd (not :openbsd)))
+  "Available only on Linux, BSD (except OpenBSD).")
 (define-socket-option-int
-  sockopt-tcp-keepidle :tcp sockint::tcp-keepidle :linux
-  "Available only on Linux.")
+  sockopt-tcp-keepidle :tcp sockint::tcp-keepidle (or :linux (and :bsd (not (or :openbsd :darwin))))
+  "Available only on Linux, BSD (except OpenBSD, Darwin).")
 (define-socket-option-int
-  sockopt-tcp-keepintvl :tcp sockint::tcp-keepintvl :linux
+  sockopt-tcp-keepintvl :tcp sockint::tcp-keepintvl (or :linux (and :bsd (not :openbsd)))
+  "Available only on Linux, BSD (except OpenBSD).")
+(define-socket-option-int
+  sockopt-tcp-user-timeout :tcp sockint::tcp-user-timeout :linux
   "Available only on Linux.")
 
 ;;; boolean options are integers really
@@ -131,9 +138,9 @@ Code for options that not every system has should be conditionalised:
 
 (defmacro define-socket-option-bool (name level c-name &optional features (info ""))
   `(define-socket-option ,name
-    ,(format nil "~@<Return the value of the ~A socket option for SOCKET. ~
+       ,(format nil "~@<Return the value of the ~A socket option for SOCKET. ~
                  This can also be updated with SETF.~:@>"
-             (symbol-name c-name))
+                (symbol-name c-name))
     ,level ,c-name
     sb-alien:int bool-to-foreign-int foreign-int-to-bool sb-alien:addr
     ,features ,info))

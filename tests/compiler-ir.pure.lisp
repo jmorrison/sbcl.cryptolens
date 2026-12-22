@@ -9,10 +9,8 @@
 ;;;; absolutely no warranty. See the COPYING and CREDITS files for
 ;;;; more information.
 
-(enable-test-parallelism)
+;(enable-test-parallelism)
 
-#-sb-devel
-(invoke-restart 'run-tests::skip-file)
 
 (import '(sb-c::combination-fun-debug-name
           sb-c::combination-fun-source-name
@@ -21,20 +19,18 @@
           sb-c::combination-p
           sb-c::basic-combination-info
           sb-c::node-tail-p
-          sb-c::do-blocks
-          sb-c::do-nodes
           sb-c::%check-bound
           sb-kernel:%bit-pos-fwd/1))
 
-(import 'ctu:inspect-ir)
+(import '(ctu:inspect-ir ctu:ir2-vops))
 
 (defun ir-full-calls (form)
   (let (calls)
     (inspect-ir
      form
      (lambda (component)
-       (do-blocks (block component)
-         (do-nodes (node nil block)
+       (ctu:do-blocks (block component)
+         (ctu:do-nodes (node nil block)
            (when (and (basic-combination-p node)
                       (eq (basic-combination-info node) :full))
              (push node calls))))))
@@ -45,23 +41,12 @@
     (inspect-ir
      form
      (lambda (component)
-       (do-blocks (block component)
-         (do-nodes (node nil block)
-           (when (basic-combination-p node)
+       (ctu:do-blocks (block component)
+         (ctu:do-nodes (node nil block)
+           (when (and (basic-combination-p node)
+                      (not (eq (sb-c::basic-combination-kind node) :local)))
              (push node calls))))))
     calls))
-
-(defun ir2-vops (form)
-  (let (vops)
-    (inspect-ir
-     form
-     (lambda (component)
-       (sb-c::do-ir2-blocks (block component)
-         (do ((vop (sb-c::ir2-block-start-vop block)
-                   (sb-c:vop-next vop)))
-             ((null vop))
-           (push (sb-c:vop-name vop) vops)))))
-    vops))
 
 (with-test (:name :%bit-pos-fwd/1-tail-called)
   (destructuring-bind (combination)
@@ -166,6 +151,7 @@
       (assert (= (funcall fun 9) 362880))
       (assert converted))))
 
+#+sb-devel
 (with-test (:name (:assignment-convert :iterative-non-tail))
   (let ((converted nil))
     (let ((fun (inspect-ir
@@ -183,6 +169,7 @@
       (assert (= (funcall fun 9) 362881))
       (assert converted))))
 
+#+sb-devel
 (with-test (:name (:assignment-convert :multiple-use))
   (let ((converted nil))
     (let ((fun (inspect-ir
@@ -203,6 +190,7 @@
       (assert (= (funcall fun 6 3 4) 12))
       (assert converted))))
 
+#+sb-devel
 (with-test (:name (:assignment-convert :optional-dispatch))
   (let ((converted 0))
     (let ((fun (inspect-ir
@@ -230,6 +218,7 @@
       ;; converted into the entry point for (BASE DISP).
       (assert (= converted 2)))))
 
+#+sb-devel
 (with-test (:name (:assignment-convert :no-self-tr))
   (let ((converted nil))
     (let ((fun (inspect-ir
@@ -257,6 +246,7 @@
       (assert converted))))
 
 ;;; Check that we are able to promote assignment lambdas into LETs.
+#+sb-devel
 (with-test (:name (:assignment-convert :can-become-let))
   (let ((assignment nil)
         (let nil))
@@ -278,6 +268,7 @@
     (assert let)))
 
 ;;; Check assignment conversion of functions which don't return.
+#+sb-devel
 (with-test (:name (:assignment-convert :non-local-exit))
   (let ((assignment nil))
     (let* ((*standard-output* (make-broadcast-stream))
@@ -300,6 +291,210 @@
       (assert (eq (funcall fun 3) 'GOOD))
       (assert (eq (funcall fun -3) 'GOOD))
       (assert assignment))))
+
+;;; Check that we can convert a group of mutually tail recursive
+;;; lambdas entered by tail calls.
+#+sb-devel
+(with-test (:name (:assignment-convert :group-entered-by-tail-calls))
+  (let ((converted '()))
+    (let ((fun (inspect-ir
+                '(lambda (n)
+                  (labels ((my-even? (n)
+                             (if (zerop n) t (my-odd? (1- n))))
+                           (my-odd? (n)
+                             (if (zerop n) nil (my-even? (1- n)))))
+                    (if (plusp n)
+                        (my-even? n)
+                        (my-odd? n))))
+                (lambda (component)
+                  (dolist (lambda (sb-c::component-lambdas component))
+                    (dolist (lambda-let (sb-c::lambda-lets lambda))
+                      (when (sb-c::functional-kind-eq lambda-let sb-c::assignment)
+                        (push lambda-let converted))))))))
+      (assert (eq (funcall fun 4) t))
+      (assert (eq (funcall fun 7) nil))
+      (assert (eq (funcall fun 0) nil))
+      (assert (= (length converted) 2))))) ; MY-EVEN?, MY-ODD?
+
+;;; The example in 5.1 of Fluet and Weeks "Contification using
+;;; Dominators", which the A_cont analysis can handle, but A_call
+;;; cannot. In this case, FM, F, G and H all have the same
+;;; continuation.
+#+sb-devel
+(with-test (:name (:assignment-convert :fluet-weeks-5.1))
+  (let ((converted '()))
+    (let ((fun (inspect-ir
+                '(lambda (b x y flag)
+                  (labels ((fm (n x)
+                             (if flag
+                                 (f (1- n) (1+ x) t)
+                                 (g (1+ n) (1- x) t)))
+                           (f (n x flag1)
+                             (if flag1
+                                 (g (* 2 n) (- 2 x) nil)
+                                 (h (* n n))))
+                           (g (n x flag2)
+                             (if flag2
+                                 (f (1+ n) (+ x 2) nil)
+                                 (h (* n x))))
+                           (h (y)
+                             (* y y)))
+                    (+ 2
+                       (if (= b 5)
+                           (fm x x)
+                           (fm b y)))))
+                (lambda (component)
+                  (dolist (lambda (sb-c::component-lambdas component))
+                    (dolist (lambda-let (sb-c::lambda-lets lambda))
+                      (when (sb-c::functional-kind-eq lambda-let sb-c::assignment)
+                        (push lambda-let converted))))))))
+      (assert (= (funcall fun 1 2 3 t) 2))
+      (assert (= (funcall fun 1 2 3 nil) 83))
+      (assert (= (length converted) 4))))) ; F, G, FM, H
+
+;;; A modified version of the above test, but with an outside call for
+;;; H.
+#+sb-devel
+(with-test (:name (:assignment-convert :fluet-weeks-5.1-modified))
+  (let ((converted '()))
+    (let ((fun (inspect-ir
+                '(lambda (b x y flag)
+                  (labels ((fm (n x)
+                             (if flag
+                                 (f (1- n) (1+ x) t)
+                                 (g (1+ n) (1- x) t)))
+                           (f (n x flag1)
+                             (if flag1
+                                 (g (* 2 n) (- 2 x) nil)
+                                 (h (* n n))))
+                           (g (n x flag2)
+                             (if flag2
+                                 (f (1+ n) (+ x 2) nil)
+                                 (h (* n x))))
+                           (h (y)
+                             (* y y)))
+                    (+ 2
+                       (cond ((= b 5)
+                              (fm x x))
+                             ((= (mod b 10) 9)
+                              (h x))
+                             (t
+                              (fm b y))))))
+                (lambda (component)
+                  (dolist (lambda (sb-c::component-lambdas component))
+                    (dolist (lambda-let (sb-c::lambda-lets lambda))
+                      (when (sb-c::functional-kind-eq lambda-let sb-c::assignment)
+                        (push lambda-let converted))))))))
+      (assert (= (funcall fun 1 2 3 t) 2))
+      (assert (= (funcall fun 1 2 3 nil) 83))
+      (assert (= (length converted) 4))))) ; F, G, FM, H
+
+;;; The example in 5.2 of Fluet and Weeks "Contification via
+;;; Dominators", which both the A_cont analysis and A_call analyses
+;;; cannot handle. In light of this, they present the maximal A_dom
+;;; analysis. In this case, F, G1, G2 and H all have the same
+;;; continuation.
+#+sb-devel
+(with-test (:name (:assignment-convert :fluet-weeks-5.2))
+  (let ((converted '()))
+    (let ((fun (inspect-ir
+                '(lambda (b x y flag)
+                  (labels ((fm (n x flag1)
+                             (if flag1
+                                 (f (1- n) (1+ x))
+                                 (f (1+ n) (1- x))))
+                           (f (n x)
+                             (cond ((= flag 0)
+                                    (g1 (* 2 n) x))
+                                   ((= flag 1)
+                                    (g1 (* n x) x))
+                                   ((= flag 2)
+                                    (g2 (* 2 n) x))
+                                   ((= flag 3)
+                                    (g2 (* n x) x))))
+                           (g1 (n x)
+                             (h (* n x)))
+                           (g2 (n x)
+                             (h (- n x)))
+                           (h (y)
+                             (* y y)))
+                    (+ 2
+                       (fm x x t)
+                       (fm b y nil))))
+                (lambda (component)
+                  (dolist (lambda (sb-c::component-lambdas component))
+                    (dolist (lambda-let (sb-c::lambda-lets lambda))
+                      (when (sb-c::functional-kind-eq lambda-let sb-c::assignment)
+                        (push lambda-let converted))))))))
+      (assert (= (funcall fun 1 2 3 0) 102))
+      (assert (= (funcall fun 1 2 3 1) 147))
+      (assert (= (funcall fun 1 2 3 2) 7))
+      (assert (= (funcall fun 1 2 3 3) 6))
+      (assert (= (length converted) 4))))) ; F, G1, G2, H
+
+;;; A, B and C are mutually tail recursive, so all three return to the
+;;; continuation of the LIST call, which is where the A_dom analysis
+;;; contifies them. C is only ever called from A and B, that is, from
+;;; inside its own group of mutually tail recursive lambdas, so it has no
+;;; call from outside the group to be spliced in at until A and B have
+;;; been converted and the tail calls to C have become ordinary calls
+;;; returning to that continuation. C cannot be LET converted instead
+;;; either, as it has more than one reference.
+#+sb-devel
+(with-test (:name (:assignment-convert :no-call-from-outside-group))
+  (let ((converted '()))
+    (let ((fun (inspect-ir
+                '(lambda (n)
+                  (labels ((a (i)
+                             (if (<= i 0) :a (c (1- i))))
+                           (b (i)
+                             (if (<= i 0) :b (c (- i 2))))
+                           (c (i)
+                             (if (oddp i) (a (1- i)) (b (1- i)))))
+                    (list (if (plusp n)
+                              (a n)
+                              (b n)))))
+                (lambda (component)
+                  (dolist (lambda (sb-c::component-lambdas component))
+                    (dolist (lambda-let (sb-c::lambda-lets lambda))
+                      (when (sb-c::functional-kind-eq lambda-let sb-c::assignment)
+                        (push lambda-let converted))))))))
+      (assert (equal (funcall fun 6) '(:a)))
+      (assert (equal (funcall fun -3) '(:b)))
+      (assert (= (length converted) 3))))) ; A, B, C
+
+;;; Like the previous test, except that the members with no call from
+;;; outside the group form a cycle: D1 is called from A and D2 while D2 is
+;;; called from B and D1, and neither can be converted on its own
+;;; beforehand the way C is above, as their callers are in two different
+;;; environments. Converting a member only needs one of its callers to
+;;; have been converted already though, so D1 can follow A and D2 can
+;;; follow B, and the cycle between the two of them does not matter.
+#+sb-devel
+(with-test (:name (:assignment-convert :cycle-of-calls-from-inside-group))
+  (let ((converted '()))
+    (let ((fun (inspect-ir
+                '(lambda (n)
+                  (labels ((a (i)
+                             (if (<= i 0) :a (d1 (1- i))))
+                           (b (i)
+                             (if (<= i 0) :b (d2 (1- i))))
+                           (d1 (i)
+                             (if (oddp i) (d2 (1- i)) (a (1- i))))
+                           (d2 (i)
+                             (if (oddp i) (d1 (1- i)) (b (1- i)))))
+                    (list (if (plusp n)
+                              (a n)
+                              (b n)))))
+                (lambda (component)
+                  (dolist (lambda (sb-c::component-lambdas component))
+                    (dolist (lambda-let (sb-c::lambda-lets lambda))
+                      (when (sb-c::functional-kind-eq lambda-let sb-c::assignment)
+                        (push lambda-let converted))))))))
+      (assert (equal (funcall fun 7) '(:a)))
+      (assert (equal (funcall fun 6) '(:b)))
+      (assert (equal (funcall fun -2) '(:b)))
+      (assert (= (length converted) 4))))) ; A, B, D1, D2
 
 (with-test (:name :empty-special-bindings)
   (assert (not (find 'sb-c::%special-unbind
@@ -329,29 +524,30 @@
                             (f)))))
                      :key (lambda (x) (combination-fun-source-name x nil))))))
 
+(defun count-type-checks (lambda)
+  (count-if (lambda (name)
+              (member name '(sb-c::%type-check-error/c sb-c::%type-check-error)))
+         (ir-calls lambda)
+         :key (lambda (x) (combination-fun-source-name x nil))))
+
 (with-test (:name :instance-constraint-intersection)
-  (assert (not (find 'sb-c::%type-check-error/c
-                     (ir-calls
-                      `(lambda (x)
-                         (typecase x
-                           (stream 2)
-                           (hash-table 1))))
-                     :key (lambda (x) (combination-fun-source-name x nil))))))
+  (assert (zerop (count-type-checks
+                  `(lambda (x)
+                     (typecase x
+                       (stream 2)
+                       (hash-table 1)))))))
 
 (with-test (:name :aref-full-call-no-type-check)
-  (assert (not (find 'sb-c::%type-check-error/c
-                     (ir-calls
-                      `(lambda (x)
-                         (aref x 0)))
-                     :key (lambda (x) (combination-fun-source-name x nil))))))
+  (assert (zerop (count-type-checks
+                  `(lambda (x)
+                     (aref x 0))))))
 
 (with-test (:name :call-full-like-p-constants)
-  (assert (not (find 'sb-c::%type-check-error/c
-                     (ir-calls
-                      `(lambda (a b)
-                         (< (truly-the double-float a) b)))
-                     :key (lambda (x) (combination-fun-source-name x nil))))))
+  (assert (zerop (count-type-checks
+                  `(lambda (a b)
+                     (< (truly-the double-float a) b))))))
 
+#+sb-devel
 (with-test (:name :constant-substitution)
   (let ((calls (ir-calls
                 `(lambda (a b)
@@ -421,21 +617,17 @@
       0)))
 
 (with-test (:name :let-no-typecheck)
-  (assert (not (find 'sb-c::%type-check-error/c
-                     (ir-calls
-                      `(lambda (x)
-                         (let ((m (the sequence x)))
-                           (values (length m)
-                                   m))))
-                     :key (lambda (x) (combination-fun-source-name x nil)))))
-  (assert (eql (count 'sb-c::%type-check-error/c
-                      (ir-calls
-                       `(lambda (x l)
-                          (let ((m (the sequence x))
-                                (l (the integer l)))
-                            (values (length m)
-                                    l))))
-                      :key (lambda (x) (combination-fun-source-name x nil)))
+  (assert (zerop (count-type-checks
+                  `(lambda (x)
+                     (let ((m (the sequence x)))
+                       (values (length m)
+                               m))))))
+  (assert (eql (count-type-checks
+                `(lambda (x l)
+                   (let ((m (the sequence x))
+                         (l (the integer l)))
+                     (values (length m)
+                             l))))
                1)))
 
 (with-test (:name :pop-special-once)
@@ -445,3 +637,280 @@
                          (declare (special s))
                          (pop s))))
       1)))
+
+#+(or x86-64 arm64)
+(with-test (:name :overflow+make-array)
+  (assert
+   (= (count 'sb-vm::overflow+t
+             (ir2-vops '(lambda (y)
+                         (make-array (1+ y)))))
+      1)))
+
+(with-test (:name :other-pointer-p)
+  (assert (zerop (count-type-checks
+                  `(lambda (x)
+                     (when (and (stringp (truly-the (or simple-string (member #\a)) x))
+                                (zerop (length x)))
+                       x))))))
+
+(with-test (:name :external-type-checks-across-functions)
+  (assert (zerop (count-type-checks
+                  `(lambda (a b)
+                     (declare (number a b)
+                              (optimize speed))
+                     (+ a b))))))
+
+(with-test (:name :consecutive-casts)
+  (assert (= (count-type-checks
+              `(lambda (x)
+                 (the fixnum (the integer x))))
+             1))
+  #+(or arm64 x86-64)
+  (assert (= (count-type-checks
+              `(lambda (x)
+                 (logand (the number x) 2)))
+             0))
+  (assert (= (count-type-checks
+              `(lambda (x)
+                 (the integer (the (real 5) x))))
+             1)))
+
+(with-test (:name :sign-extend
+            :fails-on (or :ppc :riscv :loongarch64 :sparc :mips))
+  (assert (= (count 'sb-c::mask-signed-field
+                    (ir-calls
+                     `(lambda (a)
+                        (declare ((unsigned-byte 32) a))
+                        (logior a (- (mask-field (byte 1 31) a)))))
+                    :key (lambda (x) (combination-fun-source-name x nil)))
+             1))
+  (assert (= (count 'sb-c::mask-signed-field
+                    (ir-calls
+                     `(lambda (a)
+                        (declare ((unsigned-byte 32) a))
+                        (logior (- (mask-field (byte 1 31) a)) a)))
+                    :key (lambda (x) (combination-fun-source-name x nil)))
+             1))
+  #+64-bit
+  (assert (= (count 'sb-c::mask-signed-field
+                    (ir-calls
+                     `(lambda (a)
+                        (declare ((unsigned-byte 64) a))
+                        (logior a (- (mask-field (byte 1 63) a)))))
+                    :key (lambda (x) (combination-fun-source-name x nil)))
+             1)))
+
+(with-test (:name :optional-type-checks)
+  (assert (= (count-type-checks
+              `(lambda (&optional x y)
+                 (declare (list x))
+                 (values x y)))
+             1)))
+
+(with-test (:name :flush-multiple-callables)
+  (assert (not (ir-full-calls
+                `(lambda (a b c)
+                   (declare (vector b))
+                   (find a b :test (if c #'eq #'eql))
+                   10)))))
+
+(with-test (:name :stack-allocate-make-array-reverse)
+  (let ((vops (ir2-vops `(lambda (l)
+                           (let ((j (make-array 5 :initial-contents (nreverse l))))
+                             (declare (dynamic-extent j))
+                             (opaque-identity j)
+                             10)))))
+    (assert (= (count 'sb-vm::allocate-vector-on-stack vops) 1))
+    (assert (= (count 'sb-vm::allocate-vector-on-heap vops) 0))))
+
+
+(with-test (:name :no-type-check-tail-call)
+  (destructuring-bind (combination)
+      (ir-full-calls `(lambda (x)
+                        (truly-the fixnum (funcall (the function x)))))
+    (assert (node-tail-p combination))))
+
+(with-test (:name :evenp+arithmetic
+            :fails-on (or :arm :riscv :loongarch64 :ppc64 :ppc :sparc :mips))
+  (assert (not (ir-full-calls `(lambda (x)
+                                 (evenp (+ x 3))))))
+  (assert (not (ir-full-calls `(lambda (x)
+                                 (logbitp 0 (+ x 3)))))))
+
+(with-test (:name :modarith-unknown-types
+            :fails-on (or :arm :ppc :sparc :mips))
+  (assert (not (ir-full-calls `(lambda (x)
+                                 (logand (+ x 10) 20)))))
+  (assert (not (ir-full-calls `(lambda (m x)
+                                 (logand (if m (+ x 3) (- x 2)) 20))))))
+
+(with-test (:name :reoptimize-complement)
+  (assert (not (ir-full-calls `(lambda (x)
+                                 (declare ((simple-array fixnum (*)) x)
+                                          (optimize speed))
+                                 (position 1 x :test-not #'=))))))
+
+(with-test (:name :complement-multiple-calls)
+  (assert (= (count 'complement
+                    (ir-calls
+                     `(lambda (m n)
+                        (let ((c (complement #'=)))
+                          (values (funcall c 1 m)
+                                  (funcall c 3 n)))))
+                    :key (lambda (x) (combination-fun-source-name x nil)))
+             0))
+  (assert (= (count 'complement
+                    (ir-calls
+                     `(lambda (l)
+                        (declare (list l)
+                                 (optimize speed))
+                        (position 10 l :test (complement #'=))))
+                    :key (lambda (x) (combination-fun-source-name x nil)))
+             0)))
+
+(with-test (:name :local-calls-to-&rest)
+  (assert (not (ir-full-calls
+                `(lambda (a)
+                   (flet ((a (&rest args)
+                            (apply #'eql args)))
+                     (list (a a 1)
+                           (a a 2))))))))
+
+(with-test (:name :inline-local-call-with-casts)
+  (assert (not (ir-full-calls
+                `(lambda (n)
+                   (funcall (the (function (fixnum) fixnum)
+                                 (lambda (x) (1+ x)))
+                            n))))))
+
+(with-test (:name :truncate-signed-word-error
+            :fails-on (or :ppc64 :riscv :loongarch64))
+  (assert (not (find 'sb-vm::move-from-signed
+                     (ir2-vops '(lambda (x d)
+                                 (declare ((signed-byte 64) x d))
+                                 (values (the fixnum (truncate x d)))))))))
+
+(with-test (:name :cast-movement)
+  (assert (not (find 'sb-vm::move-from-unsigned
+                     (ir2-vops '(lambda (d x c)
+                                 (declare ((simple-array word (4)) x))
+                                 (let* ((b (aref x 1))
+                                        (a (if d c b)))
+                                   (> (the word a) 10)))))))
+  (assert (find 'sb-vm::move-from-unsigned
+                (ir2-vops '(lambda (d x c)
+                            (declare ((simple-array word (4)) x))
+                            (let* ((b (aref x 1))
+                                   (a (if d c b)))
+                              (print 1)
+                              (> (the word a) 10)))))))
+
+(with-test (:name :overflow-svref
+            :skipped-on (not (or :arm64 :x86-64)))
+  (assert (not (ir-full-calls
+                `(lambda (x n)
+                   (svref x (+ n 1)))))))
+
+(with-test (:name :setf-aref-type-checks)
+  (assert (= (count-type-checks
+              `(lambda (a n)
+                 (setf (aref (the (OR (ARRAY SINGLE-FLOAT) (ARRAY DOUBLE-FLOAT)) a) 0)
+                       n)))
+             1)))
+
+(with-test (:name :constant-fold-multiple-value-uses)
+  (assert (not (ir-full-calls
+                `(lambda (a)
+                   (1+ (if a
+                           1
+                           2d0))))))
+  (assert (not (ir-full-calls
+                `(lambda (b)
+                   (truncate (if b
+                                 10 20d0)
+                             2)))))
+  (assert (not
+           (ir-full-calls
+            `(lambda (d)
+               (multiple-value-bind (v w) (if d
+                                              (values 1 6)
+                                              (values 2 5))
+                 (values v
+                         (+ w 1/2)))))))
+  (assert (not
+           (ir-full-calls
+            `(lambda (d)
+               (let ((x (if d
+                            20
+                            40)))
+                 (setf * 20)
+                 (values (truncate x 1/3))))))))
+
+(with-test (:name :make-array-et-list)
+  (assert (= (count 'list
+                    (ir-calls
+                     `(lambda (n x)
+                        (make-array n :element-type `(unsigned-byte ,x))))
+                    :key (lambda (x) (and (combination-p x)
+                                          (combination-fun-source-name x nil))))
+             0)))
+
+(with-test (:name :xep-calls-no-arg-count-checking)
+  (assert (= (count 'sb-c:verify-arg-count
+                    (ir2-vops '(lambda (n)
+                                (funcall (if n
+                                             (lambda (a) (+ a 2))
+                                             (lambda (b) (+ b 1)))
+                                 1))))
+             1)))
+
+(with-test (:name :complex-constants-to-locals)
+  (assert (= (count 'sb-vm::move-from-complex-double
+                    (ir2-vops '(lambda ()
+                                (flet ((f (p)
+                                         p))
+                                  (let ((p #c(1d0 2d0)))
+                                    (f p)
+                                    (f p))))))
+             0)))
+
+(defun check-no-list-consing (lexpr)
+  (let* ((calls (ir-calls lexpr))
+         (count (+ (count 'list calls
+                          :key (lambda (x) (combination-fun-source-name x nil)))
+                   (count 'list* calls
+                          :key (lambda (x) (combination-fun-source-name x nil))))))
+    (assert (zerop count))))
+
+(defglobal *thing* 0)
+(with-test (:name :member-as-boolean-quasiquoted-list)
+  (check-no-list-consing
+   '(lambda (x)
+     (not (null (member x (list* 1 2 3 (list 'foo 'bar)))))))
+  (check-no-list-consing
+   '(lambda (e w x y z)
+     (declare (symbol e))
+     (cond ((member e `(,w ,x)) 'this) ((member e `(,y ,z)) 'that))))
+  (check-no-list-consing
+   '(lambda (x a)
+     (if (member (the symbol x) `(,a ,*thing* :all :default :other)) 'yes 'no)))
+  (check-no-list-consing
+   '(lambda (x a)
+     (if (member x `(,a ,*thing* :other) :test 'eq) 'yes 'no)))
+  (check-no-list-consing
+   '(lambda (x a)
+     (if (member x `(,a ,*thing* -1) :test #'=) 'yes 'no)))
+  ;; try one of those to see that it works
+  (let ((f (compile nil
+                    '(lambda (x a)
+                      (if (member x `(,a ,*thing* :other) :test 'eq) 'yes 'no)))))
+    (assert (eq (funcall f 'foo 'foo) 'yes))
+    (assert (eq (funcall f  0 'whatever) 'yes))
+    (assert (eq (funcall f :other 'ignore) 'yes))
+    (assert (eq (funcall f 3 4) 'no))))
+
+(with-test (:name :aref-vector-fold)
+  (assert (null
+           (ir-calls
+            `(lambda (a)
+               (aref (vector a) 0))))))

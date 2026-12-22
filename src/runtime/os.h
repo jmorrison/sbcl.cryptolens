@@ -33,7 +33,7 @@
 #define ENABLE_PAGE_PROTECTION 1
 #endif
 
-#if defined LISP_FEATURE_CHENEYGC || defined LISP_FEATURE_SB_SAFEPOINT
+#if defined LISP_FEATURE_CHENEYGC || defined LISP_FEATURE_SB_SAFEPOINT || defined LISP_FEATURE_NONSTOP_FOREIGN_CALL
 // safepoint traps always require a signal handler
 #define INSTALL_SIG_MEMORY_FAULT_HANDLER 1
 #elif defined LISP_FEATURE_GENERATIONAL
@@ -79,8 +79,9 @@ int os_preinit(char *argv[], char *envp[]);
 #else
 #define os_preinit(dummy1,dummy2) (0)
 #endif
-void os_link_runtime();
+void os_link_runtime(lispobj, lispobj);
 void os_unlink_runtime();
+extern int alien_linkage_table_n_prelinked;
 
 /* Do anything we need to do when starting up the runtime environment
  * in this OS. */
@@ -161,6 +162,10 @@ os_context_register_addr(os_context_t *context, int offset);
 
 os_context_register_t *
 os_context_float_register_addr(os_context_t *context, int offset);
+
+/* Call proc on every register in context capable of holding a lispobj */
+extern void visit_context_registers(void (*proc)(os_context_register_t, void*),
+                                    os_context_t *context, void*);
 
 #ifdef ARCH_HAS_NPC_REGISTER
 os_context_register_t *os_context_npc_addr(os_context_t *context);

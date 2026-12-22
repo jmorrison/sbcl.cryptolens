@@ -203,10 +203,8 @@
   (with-unique-names (label pa-bits-ea)
     `(let ((,label (gen-label))
            (,pa-bits-ea
-            #+sb-thread
-            (make-ea :dword :disp (* 4 thread-pseudo-atomic-bits-slot))
-            #-sb-thread
-            (make-ea-for-symbol-value *pseudo-atomic-bits* :dword)))
+            #+sb-thread (make-ea :dword :disp (* 4 thread-pseudo-atomic-bits-slot))
+            #-sb-thread (make-ea-for-symbol-value *pseudo-atomic-bits* :dword)))
        (unless ,elide-if
          (inst mov ,pa-bits-ea ebp-tn #+sb-thread :fs))
        ,@forms
@@ -225,7 +223,6 @@
   `(progn
      (define-vop (,name)
          ,@(when translate `((:translate ,translate)))
-       (:policy :fast-safe)
        (:args (object :scs (descriptor-reg) :to :eval)
               (index :scs (any-reg immediate unsigned-reg) :to :result)
               (old-value :scs ,scs :target eax)
@@ -259,7 +256,6 @@
      (define-vop (,name)
        ,@(when translate
            `((:translate ,translate)))
-       (:policy :fast-safe)
        (:args (object :scs (descriptor-reg))
               (index :scs (any-reg immediate unsigned-reg)))
        (:arg-types ,type tagged-num)
@@ -286,7 +282,6 @@
      (define-vop (,name)
        ,@(when translate
            `((:translate ,translate)))
-       (:policy :fast-safe)
        (:args (object :scs (descriptor-reg))
               (index :scs (any-reg immediate unsigned-reg)))
        (:arg-types ,type tagged-num
@@ -318,7 +313,6 @@
     `(define-vop (,name)
        ,@(when translate
            `((:translate ,translate)))
-       (:policy :fast-safe)
        (:args (object :scs (descriptor-reg))
               (index :scs (any-reg immediate))
               (value :scs ,scs))
@@ -417,9 +411,7 @@
        (cond ((and (sc-is x any-reg descriptor-reg)
                    (or (= offset eax-offset) (= offset ebx-offset)
                        (= offset ecx-offset) (= offset edx-offset)))
-              (inst test (make-random-tn :kind :normal
-                                         :sc (sc-or-lose 'byte-reg)
-                                         :offset offset)
+              (inst test (make-random-tn (sc-or-lose 'byte-reg) offset)
                     y))
              ((sc-is x control-stack)
               (inst test (make-ea :byte :base ebp-tn

@@ -37,9 +37,7 @@
     (cond ((and (sc-is value any-reg descriptor-reg)
                 (or (= offset eax-offset) (= offset ebx-offset)
                     (= offset ecx-offset) (= offset edx-offset)))
-           (inst cmp (make-random-tn :kind :normal
-                                     :sc (sc-or-lose 'byte-reg)
-                                     :offset offset)
+           (inst cmp (make-random-tn (sc-or-lose 'byte-reg) offset)
                  immediate))
           (t
            (move eax-tn value)
@@ -166,8 +164,7 @@
 (define-vop (simple-type-predicate)
   (:args (value :scs (any-reg descriptor-reg control-stack)))
   (:conditional)
-  (:info target not-p)
-  (:policy :fast-safe))
+  (:info target not-p))
 
 ;;;; other integer ranges
 
